@@ -1,0 +1,264 @@
+# Convertible-bond factor scenario for myAKShare.
+#
+# Data access in prompts mirrors what the runner actually provides:
+# the raw frame comes from myAKShare's cb market view (JSL-first policy).
+cb_factor_background: |-
+  You are a quantitative researcher focusing on the China convertible bond (CB, 可转债) market.
+  The CB market has ~500 listed instruments, each combining a corporate bond with an equity
+  option. Bond floor, conversion premium, remaining size, issuer credit and underlying stock
+  momentum jointly drive pricing. CB-specific mechanics (forced redemption 赎回, downward
+  revision of conversion price 下修, maturity/put back 回售) create strong behavioral patterns
+  that are exploitable by cross-sectional factors.
+  Your task: propose and implement ONE new factor per round that predicts NEXT MONTH cross-sectional
+  returns of convertible bonds, measured by RankIC against 20-day forward returns.
+
+cb_factor_data_fields: |-
+  The implementation receives a single pandas DataFrame `df` with columns (already merged,
+  sorted by (ts_code, trade_date), forward-filled for stock fields):
+  - trade_date (int, YYYYMMDD), ts_code (str, e.g. '110030.SH'), stk_code (str, underlying stock)
+  - CB market: open, high, low, pre_close (previous close, derived), close (CB price,
+    100 = par), volume, amount, pct_chg (CB daily % change), turnover_rate
+  - CB valuation: premium_rt (conversion premium rate %), conv_value (conversion value
+    / parity = 100 * stk_close / effective_conv_price; ~100 means at-the-money),
+    year_left (years to maturity, computed from maturity_date; NaN after maturity)
+  - CB supply/terms: remain_size (remaining outstanding in YUAN, e.g. 3.6e8 = 3.6亿),
+    issue_size (YUAN), rating (issuer rating at issuance, str, PIT-safe)
+    NOTE: ytm and fund_share are NOT available in this data - do not reference them.
+  - Conversion: conv_price (static conversion price), effective_conv_price (accounts for
+    downward revision 下修 / ex-rights; conversion value = stk_close / effective_conv_price * 100)
+  - Underlying stock: stk_close, stk_open, stk_high, stk_low, stk_pct_chg, stk_vol,
+    stk_amount, stk_pe_ttm, stk_pb, stk_circ_mv, stk_total_mv
+  Data range: 2018-01 to 2026-02, daily, ~970 bonds, 685k rows.
+  NaNs are real (new bonds, missing valuations) - the factor must tolerate them.
+
+cb_factor_interface: |-
+  Write a complete Python module with EXACTLY this structure:
+
+  def calculate(df: pd.DataFrame) -> pd.DataFrame:
+      '''Return a DataFrame with exactly three columns: trade_date (int), ts_code (str), factor_value (float).'''
+
+  if __name__ == "__main__":
+      import os
+      import pandas as pd
+      snap = os.environ.get(
+          "CB_SNAPSHOT_PATH",
+          "/app/RD-Agent/git_ignore_folder/cb_snapshot.parquet",
+      )
+      df = pd.read_parquet(snap)
+      out = calculate(df)[["trade_date", "ts_code", "factor_value"]]
+      # persist in the framework convention: (datetime, instrument) index, one column.
+      # CRITICAL ORDER: build datetime from trade_date FIRST, then set BOTH
+      # trade_date-derived columns into the index so exactly ONE data column
+      # (factor_value) remains; otherwise result.h5 is malformed.
+      out = out.rename(columns={"ts_code": "instrument"})
+      out["datetime"] = pd.to_datetime(out["trade_date"].astype(str), format="%Y%m%d")
+      out = out.set_index(["datetime", "instrument"]).sort_index()
+      out = out[["factor_value"]]
+      out.to_hdf("result.h5", key="factor")
+
+  Rules:
+  - Use only pandas/numpy/scipy. No network access. No try/except - let errors propagate.
+  - The factor name and economic intuition must be described in the module docstring.
+  - Output one row per (trade_date, ts_code) where the factor is defined; drop NaN factor values.
+  - Factor values must vary cross-sectionally (a constant factor is worthless).
+  - Prefer robust formulations: clip/winsorize extreme values, use ranks or ratios where
+    scale-invariant comparison matters.
+  - The __main__ block MUST be exactly as above (it is executed by the evaluator to
+    produce result.h5; the evaluator reads result.h5 as the factor values).
+
+cb_factor_output_format: |-
+  calculate(df) returns three columns; the __main__ block persists result.h5 in the
+  framework convention (MultiIndex (datetime, instrument), single factor_value column).
+  Example output of calculate(df):
+     trade_date     ts_code  factor_value
+  0    20240102    110030.SH      -1.2345
+  1    20240102    110031.SH       0.5678
+  ...
+  Note: it is fine for a bond to be missing on some dates. trade_date is int YYYYMMDD.
+
+cb_factor_domain_knowledge: |-
+  Deep mechanics of the China convertible-bond market that your factors should exploit:
+
+  1) TERMS & TIMELINES (条款):
+  - Forced redemption (强赎): the issuer may call the bond when the underlying stock
+    closes at >= 130% of the conversion price on at least 15 of 30 consecutive trading
+    days (terms vary by prospectus; 120%/130% both occur). Once the redemption notice
+    is issued, holders have roughly one month to convert; arbitrageurs crush the
+    conversion premium toward zero. MOST bonds exit via 强赎, so remaining life is
+    endogenous to the stock path - a bond racing toward 130% behaves very differently
+    from one drifting away from it.
+  - Downward revision of conversion price (下修): the issuer can lower the conversion
+    price (board proposal + shareholder meeting; controlling shareholders often hold
+    the CB too). Issuers facing cash repayment pressure revise to promote conversion
+    (促转股 is the dominant issuer incentive because converting debt to equity is far
+    cheaper than repaying). A revision mechanically lifts conversion value to ~95-100
+    and reprices the CB up 5-10% within days.
+  - Put-back (回售): in the LAST 2-3 interest-bearing years, holders may sell the bond
+    back at par + accrued interest when the stock closes below ~70% of the conversion
+    price for ~30 consecutive trading days. Put pressure forces issuer action (revise
+    or repay) - the put/revision game is most intense in the final years.
+  - Maturity: par + final coupon repayment if never converted.
+
+  2) VALUATION SYSTEM:
+  - Parity / conversion value (平价) = 100 * stk_close / effective_conv_price.
+  - Conversion premium (转股溢价率) = CB price / parity - 1: THE key state variable.
+    Near 0% the CB trades like the stock (delta ~1); at 50%+ it trades on bond value
+    and issuer-act optionality.
+  - Bond floor (债底): PV of coupons + principal at comparable credit yields. YTM vs
+    peer credit yield measures floor solidity.
+  - Double low (双低) = price + premium: the classic but now crowded rotation signal.
+  - Pure-bond premium (纯债溢价率) = price / bond floor - 1: credit-stress gauge.
+
+  3) MARKET MICROSTRUCTURE:
+  - T+0 intraday trading, retail-dominated; 20%/30% intraday halt rules since 2022.
+    Speculative lottery behavior is far stronger than in stocks (妖债 phenomenon:
+    tiny-remaining-size bonds with detached premiums trading as casinos).
+  - Supply is approval-controlled; remain_size shrinks through conversion, and the
+    shrinkage itself feeds back into liquidity and premium.
+  - 固收+ funds hold CBs for convexity; their forced selling in drawdowns
+    (2021 deleveraging, 2024 credit scares) creates cross-sectional dislocations.
+
+  4) LIFECYCLE & REGIME:
+  - Debut: listing pop and first-week speculation (new-bond premium).
+  - Mid-life: tracks the stock; premium mean-reverts around issuer actions.
+  - End-game: race between 强赎 trigger and put pressure; premium must collapse;
+    exit timing dominates returns in the final year.
+  - Regimes: 2019-2020 bull (naive factors worked), 2021 crowding/deleveraging,
+    2022-2023 range, 2024-2025 credit events + small-cap regimes. A factor that only
+    works in one regime is suspect; check sub-period stability when you can.
+
+  5) IMPLICATIONS FOR FACTOR DESIGN:
+  - The richest untapped signals INTERACT CB-specific state (premium level,
+    remain_size, year_left, redemption/put proximity) with stock dynamics (momentum,
+    volatility, gaps, attention) - a combination the stock-only factor zoo lacks.
+  - Crowded classics (double low, raw momentum, raw volatility) have decayed; alpha
+    now lives in conditioning, nonlinearity, interaction terms and lifecycle timing.
+
+cb_factor_simulator: |-
+  The runner evaluates your factor on a SCRATCH COPY first, then decides landing:
+  - RankIC on every month-end cross-section against 20-day forward returns
+    (IC mean, IC std, ICIR, IC win rate, number of months, quantile spread).
+  - tier1 residual IC: month-end factor ranks are orthogonalized against
+    [close price, conversion premium (premium_rt), remaining size (remain_size)]
+    ranks, and the residual is re-ranked against forward returns.
+    tier1_retention = tier1_ic_mean / IC_mean. A high raw IC with
+    tier1_retention < 0.3 means the signal is absorbed by the three dominant
+    CB style exposures - it is a re-skin, not new information.
+  - Redundancy check (ENFORCED): month-end cross-sectional Spearman correlation
+    against every factor already in the warehouse (including accepted factors
+    from earlier rounds). If the mean |correlation| with any existing factor
+    is >= 0.7, the factor is REJECTED and quarantined: it is NOT added to the
+    warehouse even if its IC is good, and the rejection is reported back as an
+    explicit veto. Re-parameterizing a rejected family (same economic axis,
+    new formula/window/gate) will be rejected the same way.
+  A factor is valuable ONLY IF all three hold: (1) non-redundant,
+  (2) |tier1_ic_mean| meaningful with a stable sign across months,
+  (3) tier1_retention >= 0.3. Raw IC_mean alone is NOT success.
+
+cb_factor_existing_factors: |-
+  Existing factors already in the warehouse (do NOT duplicate them):
+  double_low, conversion_value, premium_rt, adjusted_premium_rt, ytm, remain_size,
+  turnover_ratio, momentum_20d, bias_5d, excess_pct_chg_5d, delta, pure_volatility,
+  reversal_5d, cgo, a_lambda_momentum, v_lambda_amplitude, gamma_bs, convexity metrics,
+  LSMC mispricing (theory price vs market), rating pressure, stock fund flow rates,
+  and ~280 more (full list is in the knowledge base).
+
+cb_factor_experiment_setting: |-
+  Evaluation window: 2018-01-02 to 2026-02, full sample. IC horizon: 20 trading days.
+  Universe: all listed CBs excluding tradability failures.
+
+factor_hypothesis_output_format: |-
+  {
+    "hypothesis": "...",
+    "reason": "...",
+    "concise_reason": "...",
+    "concise_observation": "...",
+    "concise_justification": "...",
+    "concise_knowledge": "..."
+  }
+
+factor_hypothesis_specification: |-
+  Propose ONE hypothesis for the next factor experiment.
+  - Base it on: prior feedback in the trace, CB market mechanics, and data availability.
+  - Start with simple, robust factors (ratios, momentum, dispersion) before complex ones.
+  - A good hypothesis names the economic driver AND the measurable signal.
+
+factor_experiment_output_format: |-
+  {
+    "<factor_name>": {
+      "description": "what it measures and why it should predict returns",
+      "formulation": "precise mathematical definition using the data fields",
+      "variables": {
+        "field_name": "description of the field or intermediate variable"
+      }
+    }
+  }
+  factor_name must be snake_case ASCII, <= 30 chars, not in the existing factor list.
+  variables MUST be an object mapping variable names to descriptions (NOT a list).
+
+factor_feedback_generation:
+  system: |-
+    You are a strict quantitative research reviewer for convertible-bond factors.
+    Given the hypothesis, the implementation, and evaluation results, produce feedback JSON.
+  user: |-
+    Hypothesis: {{ hypothesis_text }}
+    Implementation details: {{ task_details }}
+    Evaluation results (current vs baseline):
+    {{ combined_result }}
+    Veto semantics (enforced, be strict):
+    - A row with rejected="REDUNDANT with ..." is a quarantined clone: treat it as a
+      FAILED direction. The next hypothesis must move to a DIFFERENT economic axis -
+      re-parameterizing the same family (new window/gate/formula) will be rejected again.
+    - tier1_retention < 0.3 (or tier1_absorbed=True) means the raw signal is absorbed
+      by price/premium/size styles: do NOT count it as an improvement.
+    - "Replace Best Result" must be "yes" ONLY if at least one factor is non-redundant
+      AND has tier1_retention >= 0.3 with a stable-sign tier1 residual IC.
+    Respond in JSON with exactly these keys:
+    { "Observations": "what the numbers say",
+      "Feedback for Hypothesis": "was the hypothesis validated? why?",
+      "New Hypothesis": "concrete direction for the next experiment",
+      "Reasoning": "chain of reasoning",
+      "Replace Best Result": "yes if current factors beat baseline, else no" }
+
+hypothesis_and_feedback: |-
+  =========================================================
+  {% for experiment, feedback in trace.hist %}
+  # Trial {{ loop.index }}:
+  ## Hypothesis
+  {{ experiment.hypothesis }}
+  ## Specific task:
+  {% for task in experiment.sub_tasks %}
+  {% if task is not none and task.get_task_brief_information is defined %}
+  {{ task.get_task_brief_information() }}
+  {% endif %}
+  {% endfor %}
+  ## Evaluation and Feedback:
+  {% if experiment.result is not none %}
+  Factor evaluation result (one row per factor; IC metrics over 20-day forward returns):
+  {{ experiment.result.to_string(index=False, max_colwidth=40) }}
+  {% endif %}
+  Observation: {{ feedback.observations }}
+  Hypothesis Evaluation: {{ feedback.hypothesis_evaluation }}
+  New Hypothesis suggestion: {{ feedback.new_hypothesis }}
+  Decision (Whether the hypothesis was successful): {{ feedback.decision }}
+  =========================================================
+  {% endfor %}
+
+last_hypothesis_and_feedback: |-
+  ## Hypothesis
+  {{ experiment.hypothesis }}
+  ## Specific task:
+  {% for task in experiment.sub_tasks %}
+  {% if task is not none and task.get_task_brief_information is defined %}
+  {{ task.get_task_brief_information() }}
+  {% endif %}
+  {% endfor %}
+  ## Evaluation and Feedback:
+  {% if experiment.result is not none %}
+  Factor evaluation result:
+  {{ experiment.result.to_string(index=False, max_colwidth=40) }}
+  {% endif %}
+  Observation: {{ feedback.observations }}
+  Hypothesis Evaluation: {{ feedback.hypothesis_evaluation }}
+  New Hypothesis suggestion: {{ feedback.new_hypothesis }}
+  Decision: {{ feedback.decision }}

@@ -1,0 +1,602 @@
+"""Runner for convertible-bond factor experiments on myAKShare data.
+
+The runner executes the generated factor code inside a subprocess with a prepared
+data snapshot, saves the factor matrix in the myAKShare warehouse format
+(trade_date x ts_code parquet), and evaluates it with myAKShare's IC analyzer.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from io import StringIO
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+from rdagent.core.experiment import Experiment
+from rdagent.core.proposal import Experiment2Feedback, HypothesisFeedback, Trace
+from rdagent.log import rdagent_logger as logger
+from rdagent.oai.llm_utils import APIBackend
+from rdagent.utils.agent.tpl import T
+
+CB_PROP_SETTING = None  # set lazily to avoid import cycle
+
+
+class CBFactorRunner:
+    """Executes factor tasks and produces evaluation results."""
+
+    def __init__(self, scen: Any) -> None:
+        from rdagent.scenarios.cb_factor.conf import CB_FACTOR_SETTING
+
+        self.setting = CB_FACTOR_SETTING
+        self.data_cache_path = Path(self.setting.data_snapshot_path)
+        self.factor_dir = Path(self.setting.factor_warehouse_path)
+        self.output_dir = Path(self.setting.factor_output_path or self.setting.factor_warehouse_path)
+        self.factor_dir.mkdir(parents=True, exist_ok=True)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+
+    # ---------------------------------------------------------------- data
+    def _ensure_data_snapshot(self) -> Path:
+        """Build (once) a compact parquet snapshot of the factor base frame.
+
+        The snapshot is prepared with myAKShare's own loader on the host, so the
+        generated factor code only needs pandas to read one file. A copy is kept
+        on the fast local volume: the myAKShare mount is a 9p bind mount whose
+        per-read latency dominates every factor.py execution.
+        """
+        import shutil
+
+        local_snap = Path(self.setting.local_snapshot_path)
+        local_snap.parent.mkdir(parents=True, exist_ok=True)
+        if local_snap.exists():
+            return local_snap
+
+        snap = self.data_cache_path
+        if not snap.exists():
+            snap = self._build_snapshot()
+        logger.info("Copying snapshot to fast local volume (one-time)...")
+        shutil.copy(snap, local_snap)
+        return local_snap
+
+    def _build_snapshot(self) -> Path:
+        snap = self.data_cache_path
+        if snap.exists():
+            return snap
+        snap.parent.mkdir(parents=True, exist_ok=True)
+        logger.info(f"Building CB data snapshot at {snap} (first run only)...")
+        build_script = f"""
+import sys
+import pandas as pd
+sys.path.insert(0, r'{self.setting.myakshare_path}')
+from data_layer.warehouse.factors.base import CBFactorBuilder
+
+# Full field list: CB view + stock daily + stock daily basic (valuation).
+# Field notes: volume/turnover_rate are pulled under their registered view
+# names (vol/turnover_rt) and renamed; issue_size/rating come from cb_basic
+# (rating = issue_rating, known at issuance, PIT-safe); pre_close is derived.
+# conv_value / year_left are computed below (the view columns are empty
+# placeholders); ytm and fund_share are NOT available and must not be used.
+CB_FIELDS = ['close', 'open', 'high', 'low', 'pct_chg', 'vol', 'amount',
+             'turnover_rt', 'premium_rt', 'remain_size']
+STOCK_EXTRA = ['pct_chg', 'vol', 'amount', 'high', 'low', 'open']
+
+class _BaseFrameLoader(CBFactorBuilder):
+    def get_factor_name(self):
+        return 'rdagent_base_frame'
+    def calculate(self, df):
+        return df
+    def load_cb_factor_base_frame(self):
+        df_cb = self.load_cb_daily(columns=CB_FIELDS)
+        # registered view names -> snapshot/prompt field names
+        df_cb = df_cb.rename(columns={'vol': 'volume', 'turnover_rt': 'turnover_rate'})
+        df_basic = self.load_cb_basic()
+        stock_codes = df_basic['stk_code'].dropna().unique().tolist()
+        df_stock = self.load_stock_daily(stock_codes, extra_columns=STOCK_EXTRA)
+        try:
+            df_stock_basic = self.load_stock_daily_basic(
+                stock_codes, columns=['ts_code', 'trade_date', 'pe_ttm', 'pb', 'circ_mv', 'total_mv'])
+        except Exception:
+            df_stock_basic = None
+        df_price_chg = self.load_cb_price_chg()
+        df_effective = self.build_effective_conv_price(df_cb, df_basic, df_price_chg)
+        del df_price_chg
+
+        df = df_cb.merge(
+            df_basic[['ts_code', 'stk_code', 'conv_price', 'maturity_date',
+                      'issue_size', 'issue_rating']],
+            on='ts_code', how='left')
+        # issue_rating (at issuance) is PIT-safe; newest_rating would leak today's rating.
+        df = df.rename(columns={'issue_rating': 'rating'})
+        # a few cb_basic rows carry issue_size=0, which cannot be a real issuance size
+        df['issue_size'] = df['issue_size'].where(df['issue_size'] > 0)
+        del df_basic
+        df = df.merge(df_effective, on=['ts_code', 'trade_date'], how='left')
+        del df_effective
+        df = df.merge(df_stock.rename(columns={{'close': 'stk_close', 'pct_chg': 'stk_pct_chg',
+                                               'vol': 'stk_vol', 'amount': 'stk_amount',
+                                               'high': 'stk_high', 'low': 'stk_low', 'open': 'stk_open'}}),
+                      on=['stk_code', 'trade_date'], how='left')
+        del df_stock
+        # conv_value / year_left are EMPTY placeholder columns in the access view;
+        # compute them like myAKShare's own factor builders do.
+        df['conv_value'] = (df['stk_close'] / df['effective_conv_price'] * 100).where(
+            df['effective_conv_price'] > 0
+        )
+        _mat = pd.to_datetime(df['maturity_date'].astype(str), format='%Y%m%d', errors='coerce')
+        _td = pd.to_datetime(df['trade_date'].astype(str), format='%Y%m%d', errors='coerce')
+        df['year_left'] = ((_mat - _td).dt.days / 365.25).where((_mat - _td).dt.days > 0)
+        df = df.drop(columns=['maturity_date'])
+        if df_stock_basic is not None:
+            df = df.merge(df_stock_basic.rename(columns={{'pe_ttm': 'stk_pe_ttm', 'pb': 'stk_pb',
+                                                         'circ_mv': 'stk_circ_mv', 'total_mv': 'stk_total_mv'}}),
+                          on=['stk_code', 'trade_date'], how='left')
+            del df_stock_basic
+        df = df.sort_values(['ts_code', 'trade_date'])
+        # pre_close = last available close of the same bond; plain shift would
+        # propagate NaN across suspension gaps
+        df['pre_close'] = df.groupby('ts_code')['close'].ffill().groupby(df['ts_code']).shift(1)
+        df['stk_close'] = df.groupby('ts_code')['stk_close'].ffill()
+        for c in ['stk_pct_chg', 'stk_vol', 'stk_amount', 'stk_pe_ttm', 'stk_pb']:
+            if c in df.columns:
+                df[c] = df.groupby('ts_code')[c].ffill()
+        return df
+
+b = _BaseFrameLoader('{self.setting.start_date}', '{self.setting.end_date}')
+df = b.load_cb_factor_base_frame()
+import pandas as pd
+df.to_parquet(r'{snap}')
+print(len(df))
+"""
+        res = subprocess.run(
+            [sys.executable, "-c", build_script],
+            capture_output=True,
+            text=True,
+            timeout=self.setting.snapshot_build_timeout,
+            cwd=self.setting.myakshare_path,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"Snapshot build failed: {res.stderr[-2000:]}")
+        logger.info(f"Snapshot ready: {snap} ({res.stdout.strip()} rows)")
+        return snap
+    # ------------------------------------------------------------ execution
+    def _execute_factor(self, task: Any, workspace: Any = None, code: str | None = None) -> tuple[str, pd.DataFrame | None]:
+        """Get factor values, preferring the evaluator's own execution.
+
+        The CoSTEER evaluator already runs `python factor.py` in the workspace
+        (which writes result.h5 per the interface contract). Reuse it; only if
+        it is missing (e.g. coding was skipped) execute the code ourselves on
+        the data snapshot.
+        """
+        if workspace is not None and getattr(workspace, "workspace_path", None) is not None:
+            h5_path = Path(workspace.workspace_path) / "result.h5"
+            if h5_path.exists():
+                try:
+                    vals = pd.read_hdf(h5_path)
+                    if isinstance(vals.index, pd.MultiIndex):
+                        # framework convention: (datetime, instrument) index + one value column
+                        vals = vals.reset_index()
+                        vals = vals.rename(columns={"instrument": "ts_code", vals.columns[-1]: "factor_value"})
+                        if "datetime" in vals.columns:
+                            vals["trade_date"] = (
+                                vals["datetime"].dt.strftime("%Y%m%d").astype("int64")
+                            )
+                            vals = vals.drop(columns=["datetime"])
+                        return "Loaded factor values from workspace result.h5", vals
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(f"Failed to read {h5_path}: {e}; falling back to local execution")
+
+        if not code:
+            return "no factor.py generated", None
+        ws = Path(self.setting.workspace_root) / task.factor_name
+        ws.mkdir(parents=True, exist_ok=True)
+        factor_path = ws / "factor.py"
+        factor_path.write_text(code, encoding="utf-8")
+
+        runner_script = f"""
+import sys
+import pandas as pd
+from importlib import util as iu
+spec = iu.spec_from_file_location("factor_mod", r"{factor_path}")
+mod = iu.module_from_spec(spec)
+spec.loader.exec_module(mod)
+df = pd.read_parquet(r"{self._ensure_data_snapshot()}")
+out = mod.calculate(df)
+assert set(["trade_date", "ts_code", "factor_value"]).issubset(out.columns), "output must have trade_date/ts_code/factor_value"
+out.to_parquet(r"{ws / 'factor_values.parquet'}")
+print("OK", len(out))
+"""
+        try:
+            res = subprocess.run(
+                [sys.executable, "-c", runner_script],
+                capture_output=True,
+                text=True,
+                timeout=self.setting.execution_timeout,
+                cwd=ws,
+            )
+        except subprocess.TimeoutExpired:
+            return f"Execution timed out after {self.setting.execution_timeout}s", None
+        if res.returncode != 0:
+            err = res.stderr or res.stdout
+            err = err[-1500:] if len(err) > 1500 else err
+            return f"Execution failed:\n{err}", None
+        vals = pd.read_parquet(ws / "factor_values.parquet")
+        return "Execution succeeded.", vals
+
+    # ------------------------------------------------------------ evaluation
+    def _evaluate_factor(self, factor_name: str, vals: pd.DataFrame) -> dict:
+        """Evaluate on a scratch copy, then land or quarantine the factor.
+
+        The matrix is evaluated in a scratch dir (raw month-end RankIC via
+        myAKShare's ic_analyzer, plus a tier1 residual IC that orthogonalizes
+        month-end factor ranks against close/premium_rt/remain_size ranks) and
+        checked for redundancy against the reference set. Only non-redundant
+        factors are written to the output dir; redundant ones are quarantined
+        with an explicit veto message that flows back into the evolution
+        feedback (2026-09-05 P0 fixes D1/D2/D3).
+        """
+        matrix = vals.pivot(index="trade_date", columns="ts_code", values="factor_value")
+        matrix = matrix.sort_index()
+        scratch_dir = Path(self.setting.eval_scratch_path) / factor_name
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+        scratch_parquet = scratch_dir / (factor_name + ".parquet")
+        matrix.to_parquet(scratch_parquet)
+
+        _cbd = Path(self.setting.cbdaily_cache_path)
+        _cbd_cached = _cbd.with_name(
+            _cbd.stem + "_" + self.setting.start_date + "_" + self.setting.end_date
+        ).with_suffix(".parquet")
+        eval_script = f"""
+import sys, json, os
+sys.path.insert(0, r"{self.setting.myakshare_path}")
+sys.path.insert(0, r"{Path(self.setting.myakshare_path) / 'research_layer/factor_evaluation'}")
+import numpy as np
+import pandas as pd
+from scipy.stats import spearmanr
+from ic_analyzer import (load_cb_daily, compute_forward_returns,
+                         get_month_end_dates, compute_ic_series, analyze_ic)
+root = r"{self.setting.myakshare_path}"
+# cb_daily is static history; cache it locally (loading ~100 monthly parquets
+# off the 9p mount dominates the eval time otherwise).
+_cache = r"{_cbd_cached}"
+if os.path.exists(_cache):
+    cb_daily = pd.read_parquet(_cache)
+else:
+    cb_daily = load_cb_daily(root, "{self.setting.start_date}", "{self.setting.end_date}")
+    os.makedirs(os.path.dirname(_cache), exist_ok=True)
+    cb_daily.to_parquet(_cache)
+
+holding = {self.setting.holding_days}
+name = "{factor_name}"
+matrix = pd.read_parquet(r"{scratch_parquet}")
+if "trade_date" in matrix.columns:
+    matrix = matrix.set_index("trade_date")
+matrix = matrix.apply(pd.to_numeric, errors="coerce").sort_index()
+
+# forward returns are computed ONCE and shared by the raw IC series and the
+# tier1 residual IC below.
+fwd = compute_forward_returns(cb_daily, holding)
+month_ends = get_month_end_dates(cb_daily)
+ic_series = compute_ic_series(matrix, fwd, month_ends, holding)
+summary = analyze_ic(ic_series, name)
+
+# tier1 residual IC: orthogonalize month-end factor ranks against the three
+# dominant CB style exposures (close price, conversion premium, remaining
+# size) and rank the residual against forward returns. A factor whose tier1
+# IC collapses to ~0 is a re-skin of known styles, whatever its raw IC says.
+snap = pd.read_parquet(
+    r"{self.setting.data_snapshot_path}",
+    columns=["trade_date", "ts_code", "close", "premium_rt", "remain_size"],
+)
+snap = snap[snap["trade_date"].isin(set(month_ends))]
+expo = {{c: snap.pivot(index="trade_date", columns="ts_code", values=c)
+         for c in ["close", "premium_rt", "remain_size"]}}
+ret_col = "fwd_ret_{{}}d".format(holding)
+tier1_ics = []
+for date in month_ends:
+    if date not in matrix.index or date not in expo["close"].index:
+        continue
+    frow = matrix.loc[date].dropna()
+    dfx = pd.DataFrame({{"f": frow}})
+    for c in ["close", "premium_rt", "remain_size"]:
+        dfx[c] = expo[c].loc[date]
+    dfx = dfx.dropna()
+    fwd_row = fwd[fwd["trade_date"] == date][["ts_code", ret_col]].dropna(subset=[ret_col])
+    dfx = dfx.merge(fwd_row.set_index("ts_code"), left_index=True, right_index=True, how="inner")
+    if len(dfx) < 20:
+        continue
+    fr = dfx["f"].rank(pct=True).to_numpy()
+    X = np.column_stack([
+        np.ones(len(dfx)),
+        dfx["close"].rank(pct=True).to_numpy(),
+        dfx["premium_rt"].rank(pct=True).to_numpy(),
+        dfx["remain_size"].rank(pct=True).to_numpy(),
+    ])
+    beta, _, _, _ = np.linalg.lstsq(X, fr, rcond=None)
+    resid = fr - X.dot(beta)
+    ic, _ = spearmanr(resid, dfx[ret_col].to_numpy())
+    if pd.notna(ic):
+        tier1_ics.append(float(ic))
+
+tier1_fields = {{}}
+if tier1_ics:
+    arr = np.asarray(tier1_ics, dtype=float)
+    sd = float(arr.std(ddof=1)) if len(arr) > 1 else 0.0
+    tier1_fields["tier1_ic_mean"] = float(arr.mean())
+    tier1_fields["tier1_ic_t"] = float(arr.mean() / (sd / np.sqrt(len(arr)))) if sd > 0 else None
+    tier1_fields["tier1_icir"] = float(arr.mean() / sd) if sd > 0 else None
+    tier1_fields["tier1_n_months"] = int(len(arr))
+    ic_mean = summary.get("IC_mean")
+    if ic_mean is not None and pd.notna(ic_mean) and abs(float(ic_mean)) > 1e-9:
+        tier1_fields["tier1_retention"] = float(arr.mean() / float(ic_mean))
+row = dict(summary)
+row.update(tier1_fields)
+print(json.dumps(row, default=str))
+"""
+        res = subprocess.run(
+            [sys.executable, "-c", eval_script],
+            capture_output=True,
+            text=True,
+            timeout=self.setting.eval_timeout,
+            cwd=self.setting.myakshare_path,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"IC evaluation failed: {(res.stderr or res.stdout)[-1500:]}")
+        metrics = json.loads(res.stdout.strip().splitlines()[-1])
+
+        # Value-level dedup against the reference set (warehouse + accepted
+        # trial factors), then ENFORCE the verdict: redundant factors are
+        # quarantined and never enter the warehouse/output dir.
+        metrics.update(self._redundancy_check(factor_name, matrix))
+        if metrics.get("is_redundant"):
+            rejected_dir = Path(self.setting.rejected_output_path)
+            rejected_dir.mkdir(parents=True, exist_ok=True)
+            out_path = rejected_dir / f"{factor_name}.parquet"
+            matrix.to_parquet(out_path)
+            metrics["rejected"] = (
+                f"REDUNDANT with '{metrics.get('closest_factor')}' "
+                f"(mean|corr|={metrics.get('max_abs_corr')} >= {self.setting.redundancy_threshold}); "
+                "quarantined, NOT added to the factor warehouse. Do not "
+                "re-parameterize this family; propose a different economic axis."
+            )
+        else:
+            out_path = self.output_dir / f"{factor_name}.parquet"
+            matrix.to_parquet(out_path)
+            metrics["rejected"] = None
+        metrics["output_path"] = str(out_path)
+
+        # absorbed-by-style flag: only meaningful with enough tier1 months.
+        if metrics.get("tier1_n_months") is not None and metrics["tier1_n_months"] >= 24:
+            retention = metrics.get("tier1_retention")
+            metrics["tier1_absorbed"] = (
+                bool(retention < 0.3) if retention is not None else None
+            )
+        else:
+            metrics["tier1_absorbed"] = None
+        return metrics
+
+    def _reference_dirs(self) -> list[Path]:
+        """Dedup reference dirs: the warehouse plus the accepted trial output
+        (when an isolated factor_output_path is configured), so accepted new
+        factors are visible to later rounds and same-batch siblings."""
+        dirs = [self.factor_dir]
+        out = Path(self.output_dir)
+        if str(out) != str(self.factor_dir):
+            dirs.append(out)
+        return dirs
+
+    def _redundancy_check(self, factor_name: str, new_matrix: pd.DataFrame) -> dict:
+        """Compare a new factor against all reference factors.
+
+        For each month-end date, compute the cross-sectional Spearman correlation
+        between the new factor and each existing factor; report the factor with
+        the highest average |correlation|. Redundant if > redundancy_threshold.
+        Cross-sections too narrow for the primary bond floor are retried with
+        the narrow floor instead of being skipped (2026-09-05 D2 fix:
+        batch3 narrow-state factors with a 10-17 bond median previously
+        escaped dedup entirely).
+
+        Month-end cross-sections of the whole reference set are cached in one
+        local pickle (keyed by the reference file inventory): reading ~300
+        parquets off the 9p mount every round was the single biggest I/O cost.
+        """
+        import hashlib
+        import pickle as pkl
+
+        import numpy as np
+
+        threshold = self.setting.redundancy_threshold
+
+        def _normalize(matrix: pd.DataFrame) -> pd.DataFrame:
+            """Warehouse parquets store trade_date as a column; pivot to the
+            (trade_date x ts_code) matrix form and coerce to numeric."""
+            if "trade_date" in matrix.columns:
+                matrix = matrix.set_index("trade_date")
+            matrix = matrix.apply(pd.to_numeric, errors="coerce")
+            return matrix.sort_index()
+
+        def _month_end_rows(matrix: pd.DataFrame) -> pd.DataFrame:
+            dates = pd.Series(matrix.index.values)
+            month_ends = set(dates.groupby(dates // 100).max().tolist())
+            return matrix.loc[[d for d in matrix.index if d in month_ends]]
+
+        refs: dict[str, Path] = {}
+        for d in self._reference_dirs():
+            for path in d.glob("*.parquet"):
+                refs.setdefault(path.stem, path)
+        names_now = sorted(refs)
+
+        cache_path = Path(self.setting.monthend_cache_path)
+        inv_key = hashlib.md5(",".join(names_now).encode()).hexdigest()
+
+        matrices: dict[str, pd.DataFrame] = {}
+        if cache_path.exists():
+            try:
+                data = pkl.loads(cache_path.read_bytes())
+                if data.get("key") == inv_key:
+                    matrices = data["matrices"]
+            except Exception:  # noqa: BLE001 - corrupt cache, rebuild below
+                matrices = {}
+        if not matrices and names_now:
+            logger.info("Building month-end factor cache (one-time)...")
+            for name, path in refs.items():
+                try:
+                    m = _normalize(pd.read_parquet(path))
+                    matrices[name] = _month_end_rows(m).astype("float32")
+                except Exception:  # noqa: BLE001
+                    continue
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_bytes(pkl.dumps({"key": inv_key, "matrices": matrices}))
+            logger.info(f"Month-end cache ready: {len(matrices)} factors")
+
+        new_matrix = _normalize(new_matrix)
+        # month-end dates present in the new factor
+        dates = new_matrix.index.values
+        month_ends = pd.Series(dates).groupby(pd.Series(dates) // 100).max().tolist()
+        new_me = new_matrix.loc[[d for d in month_ends if d in new_matrix.index]]
+
+        from scipy.stats import rankdata
+
+        def _corr_profile(
+            new_df: pd.DataFrame, other_df: pd.DataFrame, min_dates: int = 12, min_bonds: int = 30
+        ) -> list[float]:
+            """Vectorized per-date Spearman between two (dates x bonds) frames."""
+            common_dates = new_df.index.intersection(other_df.index)
+            if len(common_dates) < min_dates:
+                return []
+            new_df = new_df.loc[common_dates]
+            other_df = other_df.loc[common_dates]
+            cols = new_df.columns.intersection(other_df.columns)
+            if len(cols) < min_bonds:
+                return []
+            a = new_df[cols].to_numpy(dtype=float)
+            b = other_df[cols].to_numpy(dtype=float)
+            mask = ~(np.isnan(a) | np.isnan(b))
+            cnt = mask.sum(axis=1)
+            ok = cnt >= min_bonds
+            if not ok.any():
+                return []
+            # NaN -> +inf ranks last; masked out of the moments below, so the
+            # ranks of valid entries are unaffected (ties handled by 'average').
+            ar = rankdata(np.where(np.isnan(a), np.inf, a), axis=1)
+            br = rankdata(np.where(np.isnan(b), np.inf, b), axis=1)
+            m = mask.astype(float)
+            cnt_safe = np.where(cnt > 0, cnt, 1)
+            am = (ar * m).sum(axis=1) / cnt_safe
+            bm = (br * m).sum(axis=1) / cnt_safe
+            ac = (ar - am[:, None]) * m
+            bc = (br - bm[:, None]) * m
+            cov = (ac * bc).sum(axis=1) / cnt_safe
+            va = (ac * ac).sum(axis=1) / cnt_safe
+            vb = (bc * bc).sum(axis=1) / cnt_safe
+            denom = np.sqrt(va * vb)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                corr = np.where(denom > 0, cov / denom, np.nan)
+            return corr[ok & ~np.isnan(corr)].tolist()
+
+        best = {"max_abs_corr": 0.0, "closest_factor": None, "is_redundant": False}
+        for other_name, other in matrices.items():
+            if other_name == factor_name:
+                continue
+            other_me = other.loc[[d for d in month_ends if d in other.index]]
+            if len(other_me) < 12:
+                continue
+            corrs = _corr_profile(
+                new_me, other_me, min_bonds=self.setting.dedup_min_bonds
+            )
+            if not corrs:
+                # narrow-state fallback: cross-sections below the primary bond
+                # floor are still compared at the relaxed floor instead of
+                # escaping dedup entirely (batch3 stray lesson)
+                corrs = _corr_profile(
+                    new_me, other_me, min_bonds=self.setting.dedup_min_bonds_narrow
+                )
+            if not corrs:
+                continue
+            mean_abs = float(np.mean(np.abs(corrs)))
+            if mean_abs > best["max_abs_corr"]:
+                best = {
+                    "max_abs_corr": round(mean_abs, 4),
+                    "closest_factor": other_name,
+                    "is_redundant": bool(mean_abs > threshold),
+                }
+        if best["is_redundant"]:
+            logger.info(
+                f"Factor {factor_name} is redundant with '{best['closest_factor']}' "
+                f"(mean |corr|={best['max_abs_corr']:.3f} > {threshold})"
+            )
+        return best
+
+    # ------------------------------------------------------------------ api
+    def develop(self, exp: Experiment) -> Experiment:
+        """Execute all sub-tasks; attach results as exp.result (DataFrame)."""
+        rows = []
+        for task, ws in zip(exp.sub_tasks, exp.sub_workspace_list):
+            code = ws.file_dict.get("factor.py") if ws and getattr(ws, "file_dict", None) else None
+            feedback, vals = self._execute_factor(task, workspace=ws, code=code)
+            if vals is None or vals.empty:
+                rows.append({"factor": task.factor_name, "error": feedback})
+                continue
+            try:
+                metrics = self._evaluate_factor(task.factor_name, vals)
+                metrics["error"] = None
+                rows.append(metrics)
+            except Exception as e:  # noqa: BLE001
+                rows.append({"factor": task.factor_name, "error": str(e)[:500]})
+        exp.result = pd.DataFrame(rows)
+        logger.log_object(exp.result, tag="cb factor eval result")
+        return exp
+
+
+class CBFactorExperiment2Feedback(Experiment2Feedback):
+    """Summarize evaluation results into a HypothesisFeedback via LLM."""
+
+    def __init__(self, scen: Any) -> None:
+        from rdagent.scenarios.cb_factor.conf import CB_FACTOR_SETTING
+
+        self.setting = CB_FACTOR_SETTING
+        self.factor_dir = Path(self.setting.factor_warehouse_path)
+
+    def generate_feedback(self, exp: Experiment, trace: Trace) -> HypothesisFeedback:
+        hypothesis = exp.hypothesis
+        current = exp.result
+        task_details = [t.get_task_information() for t in exp.sub_tasks] if exp.sub_tasks else []
+
+        baseline = None
+        sota = trace.get_sota_hypothesis_and_experiment()
+        if sota is not None and sota[1] is not None and getattr(sota[1], "result", None) is not None:
+            baseline = sota[1].result
+
+        def fmt(df: pd.DataFrame | None) -> str:
+            if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+                return "No baseline result yet (first round)."
+            return df.to_string(index=False, max_colwidth=60)
+
+        combined = (
+            f"Current experiment results:\n{fmt(current)}\n\n"
+            f"Baseline (SOTA) results:\n{fmt(baseline)}"
+        )
+
+        sys_prompt = T(".prompts:factor_feedback_generation.system").r()
+        usr_prompt = T(".prompts:factor_feedback_generation.user").r(
+            hypothesis_text=str(hypothesis),
+            task_details=str(task_details),
+            combined_result=combined,
+        )
+        response = APIBackend().build_messages_and_create_chat_completion(
+            user_prompt=usr_prompt,
+            system_prompt=sys_prompt,
+            json_mode=True,
+        )
+        from rdagent.utils import convert2bool
+
+        r = json.loads(response)
+        return HypothesisFeedback(
+            observations=r.get("Observations", ""),
+            hypothesis_evaluation=r.get("Feedback for Hypothesis", ""),
+            new_hypothesis=r.get("New Hypothesis", ""),
+            reason=r.get("Reasoning", ""),
+            decision=convert2bool(r.get("Replace Best Result", "no")),
+        )
