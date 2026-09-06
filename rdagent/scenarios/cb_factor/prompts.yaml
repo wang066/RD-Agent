@@ -28,6 +28,15 @@ cb_factor_data_fields: |-
     downward revision 下修 / ex-rights; conversion value = stk_close / effective_conv_price * 100)
   - Underlying stock: stk_close, stk_open, stk_high, stk_low, stk_pct_chg, stk_vol,
     stk_amount, stk_pe_ttm, stk_pb, stk_circ_mv, stk_total_mv
+  - PIT fundamentals (REAL announcements, NOT price ratios - 2026-09-06): quarterly
+    financial indicators of the underlying stock, each value visible only from the
+    first trading day AFTER its announcement date (strict ann_date T+1, then
+    forward-filled until the next report): stk_eps, stk_bps, stk_ocfps,
+    stk_roe_yearly (annualized ROE), stk_debt_to_assets, stk_netprofit_yoy,
+    stk_current_ratio. Quarterly reporting rhythm: expect months of unchanged
+    (stale) values and leading NaNs (pre-listing / pre-first-report). Do NOT
+    reconstruct "fundamentals" from price ratios (close/pb etc.) - those are
+    momentum in disguise and are on the dead-axis list.
   Data range: 2018-01 to 2026-02, daily, ~970 bonds, 685k rows.
   NaNs are real (new bonds, missing valuations) - the factor must tolerate them.
 
@@ -134,16 +143,47 @@ cb_factor_domain_knowledge: |-
   - Crowded classics (double low, raw momentum, raw volatility) have decayed; alpha
     now lives in conditioning, nonlinearity, interaction terms and lifecycle timing.
 
+cb_factor_dead_axes: |-
+  DEAD economic axes - independent five-batch validation verdicts (224 mined
+  factors, 2026-09-04..06). Proposing any of these axes again, in any
+  parameterization, will fail: they are either absorbed by the ten style
+  exposures or dead out-of-sample. Move to a different economic driver.
+  - Lottery / extreme-return tail dispersion (max-ret, skew, tail-residual
+    families): absorbed by volatility; OOS collapse. Includes any
+    "dispersion/participation of residual returns" re-skin.
+  - Redemption-trigger uncertainty (zone occupancy x premium proximity):
+    formally rejected 2026-09-06 - ten known exposures explain ~90% of its IC;
+    next-open spread indistinguishable from zero. Do NOT rebuild it.
+  - Conversion supply / absorption / float scarcity shocks (overhang vs ADV,
+    float supply medians): clones of conversion_value / size exposures.
+  - Price-implied "fundamentals" (log(close/pb), close/pe book proxies):
+    the snapshot now carries REAL T+1 fundamentals (stk_eps, stk_bps, ...);
+    price-ratio proxies are momentum in disguise and die out-of-sample.
+  - Low-premium conditioned stock-momentum transmission (precliff/turn-excess
+    family): the premium information does not condition on stock momentum
+    (three independent falsifications).
+  - CB-vs-stock attention / activity-gap reversal (relative turnover,
+    lead-lag asymmetry): re-skins of turnover_ratio momentum.
+  - Put-zone / put-rebound event-conditioned reversal (all window/gate
+    variants): event samples too thin, OOS flip.
+  - Capture-asymmetry reversal (up/down capture gaps, ATM-gated variants):
+    the strongest-looking variant (t=5.11, above the 224-factor noise ceiling)
+    still collapsed out-of-sample.
+  - Term/vol premium richness and maturity-anchor catch-up: absorbed by
+    years_to_maturity + volatility exposures.
+
 cb_factor_simulator: |-
   The runner evaluates your factor on a SCRATCH COPY first, then decides landing:
   - RankIC on every month-end cross-section against 20-day forward returns
     (IC mean, IC std, ICIR, IC win rate, number of months, quantile spread).
-  - tier1 residual IC: month-end factor ranks are orthogonalized against
-    [close price, conversion premium (premium_rt), remaining size (remain_size)]
-    ranks, and the residual is re-ranked against forward returns.
-    tier1_retention = tier1_ic_mean / IC_mean. A high raw IC with
-    tier1_retention < 0.3 means the signal is absorbed by the three dominant
-    CB style exposures - it is a re-skin, not new information.
+  - tier1 residual IC: month-end factor ranks are orthogonalized against TEN
+    known CB style exposures [double_low, premium_rt, absolute_price,
+    momentum_20d, cb_volatility_20d, turnover_ratio, remain_mkt_value,
+    years_to_maturity, delta, stock_pe_ttm] and the residual is re-ranked
+    against forward returns. tier1_retention = tier1_ic_mean / IC_mean. A high
+    raw IC with tier1_retention < 0.3 means the signal is absorbed by known
+    style exposures - it is a re-skin, not new information. The exposure set
+    that actually entered is reported in the tier1_exposures column.
   - Redundancy check (ENFORCED): month-end cross-sectional Spearman correlation
     against every factor already in the warehouse (including accepted factors
     from earlier rounds). If the mean |correlation| with any existing factor
@@ -206,11 +246,15 @@ factor_feedback_generation:
     Evaluation results (current vs baseline):
     {{ combined_result }}
     Veto semantics (enforced, be strict):
-    - A row with rejected="REDUNDANT with ..." is a quarantined clone: treat it as a
-      FAILED direction. The next hypothesis must move to a DIFFERENT economic axis -
-      re-parameterizing the same family (new window/gate/formula) will be rejected again.
+    - A row with rejected="REDUNDANT with ..." (including "(same-batch twin)") is a
+      quarantined clone: treat it as a FAILED direction. The next hypothesis must move
+      to a DIFFERENT economic axis - re-parameterizing the same family (new
+      window/gate/formula, or just flipping the sign) will be rejected again.
     - tier1_retention < 0.3 (or tier1_absorbed=True) means the raw signal is absorbed
-      by price/premium/size styles: do NOT count it as an improvement.
+      by the ten known style exposures: do NOT count it as an improvement.
+    - If a "VETOED / ABSORBED this round" block is present, you MUST restate every
+      vetoed axis by name in "Observations" and your "New Hypothesis" must be on a
+      genuinely different economic driver.
     - "Replace Best Result" must be "yes" ONLY if at least one factor is non-redundant
       AND has tier1_retention >= 0.3 with a stable-sign tier1 residual IC.
     Respond in JSON with exactly these keys:

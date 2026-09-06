@@ -27,6 +27,17 @@ class CBFactorSettings(BasePropSetting):
     local_snapshot_path: str = "git_ignore_folder/cb_snapshot.parquet"
     monthend_cache_path: str = "git_ignore_folder/factor_monthend_cache.pkl"
     cbdaily_cache_path: str = "git_ignore_folder/cb_daily_cache.parquet"
+    exposure_cache_path: str = "git_ignore_folder/exposure_monthend_cache.pkl"
+
+    # tier1 residual IC exposure set (2026-09-06: 3 -> 10 factors). These are
+    # the ten style exposures that killed every strong-looking candidate in
+    # the five-batch independent validation (the redemption-uncertainty axis
+    # lost ~90% of its IC to exactly this set). Comma-separated warehouse
+    # factor names; missing files are skipped and recorded in tier1_exposures.
+    tier1_exposures: str = (
+        "double_low,premium_rt,absolute_price,momentum_20d,cb_volatility_20d,"
+        "turnover_ratio,remain_mkt_value,years_to_maturity,delta,stock_pe_ttm"
+    )
 
     # experiment window
     start_date: str = "20180101"

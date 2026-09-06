@@ -34,6 +34,7 @@ class CBFactorScenario(Scenario):
         self._output_format = deepcopy(T(".prompts:cb_factor_output_format").r())
         self._interface = deepcopy(T(".prompts:cb_factor_interface").r())
         self._simulator = deepcopy(T(".prompts:cb_factor_simulator").r())
+        self._dead_axes = deepcopy(T(".prompts:cb_factor_dead_axes").r())
         self._report_context = self._load_report_context()
         self._semantic_map_cache: str | None = None
         self._performance_digest_cache: str | None = None
@@ -282,6 +283,9 @@ The output of your code should be in the format:
 {self.output_format}
 The evaluator that will judge your factor:
 {self.simulator}
+DEAD economic axes (independently falsified; proposing them in any
+parameterization WILL be rejected - choose a different economic driver):
+{self._dead_axes}
 Existing factor map with economic logic (avoid duplicating these IDEAS):
 {self.existing_factors}
 
