@@ -7,7 +7,7 @@ import numpy as np
 from rdagent.core.utils import import_class
 from rdagent.oai.backend.base import APIBackend as BaseAPIBackend
 from rdagent.oai.llm_conf import LLM_SETTINGS
-from rdagent.utils import md5_hash  # for compatible with previous import
+from rdagent.utils import md5_hash, zhipu_embedding_safe_truncate  # for compatible with previous import
 
 
 def calculate_embedding_distance_between_str_list(
@@ -17,7 +17,14 @@ def calculate_embedding_distance_between_str_list(
     if not source_str_list or not target_str_list:
         return [[]]
 
-    embeddings = APIBackend().create_embedding(source_str_list + target_str_list)
+    # Zhipu embedding-3 rejects single inputs above ~3072 tokens with HTTP 400
+    # code 1210. Query-side inputs (specs + feedback text) can exceed that,
+    # killing the whole loop; truncate each item the same way as the KG write
+    # path (see vector_base.zhipu_embedding_safe_truncate).
+    embeddings = APIBackend().create_embedding(
+        [zhipu_embedding_safe_truncate(s) for s in source_str_list]
+        + [zhipu_embedding_safe_truncate(s) for s in target_str_list]
+    )
 
     source_embeddings = embeddings[: len(source_str_list)]
     target_embeddings = embeddings[len(source_str_list) :]

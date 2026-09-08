@@ -204,3 +204,22 @@ def md5_hash(input_string: str) -> str:
     input_bytes = input_string.encode("utf-8")
     hash_md5.update(input_bytes)
     return hash_md5.hexdigest()
+
+
+def zhipu_embedding_safe_truncate(text: str, budget: int = 8000) -> str:
+    """
+    Truncate text so the Zhipu embedding-3 API accepts it.
+
+    Zhipu rejects single inputs above ~3072 tokens with HTTP 400 code 1210
+    ("API 调用参数有误"): measured boundaries are ~9.0k ASCII chars and
+    ~4.0k CJK chars. Weight CJK chars 2.25x ASCII and keep the weighted
+    length under `budget`, which stays safely below both boundaries.
+    (Single source of truth: import from here, not from vector_base, to
+    avoid circular imports with oai.llm_utils.)
+    """
+    weighted = 0
+    for i, c in enumerate(text):
+        weighted += 2.25 if "\u4e00" <= c <= "\u9fff" else 1
+        if weighted > budget:
+            return text[:i]
+    return text

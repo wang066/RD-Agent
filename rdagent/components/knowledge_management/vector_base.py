@@ -8,23 +8,7 @@ from scipy.spatial.distance import cosine
 from rdagent.core.knowledge_base import KnowledgeBase
 from rdagent.log import rdagent_logger as logger
 from rdagent.oai.llm_utils import APIBackend
-
-
-def zhipu_embedding_safe_truncate(text: str, budget: int = 8000) -> str:
-    """
-    Truncate text so the Zhipu embedding-3 API accepts it.
-
-    Zhipu rejects inputs above ~4096 tokens with HTTP 400 code 1210
-    ("API 调用参数有误"): measured boundaries are ~9.0k ASCII chars and
-    ~4.0k CJK chars. Weight CJK chars 2.25x ASCII and keep the weighted
-    length under `budget`, which stays safely below both boundaries.
-    """
-    weighted = 0
-    for i, c in enumerate(text):
-        weighted += 2.25 if "\u4e00" <= c <= "\u9fff" else 1
-        if weighted > budget:
-            return text[:i]
-    return text
+from rdagent.utils import zhipu_embedding_safe_truncate
 
 
 class KnowledgeMetaData:

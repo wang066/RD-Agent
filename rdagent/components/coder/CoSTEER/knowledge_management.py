@@ -434,24 +434,32 @@ class CoSTEERRAGStrategyV2(CoSTEERRAGStrategy):
             success_task_to_knowledge_dict=self.knowledgebase.success_task_to_knowledge_dict,
         )
 
-        queried_knowledge_v2 = self.former_trace_query(
-            evo,
-            queried_knowledge_v2,
-            self.settings.v2_query_former_trace_limit,
-            self.settings.v2_add_fail_attempt_to_latest_successful_execution,
-        )
-        queried_knowledge_v2 = self.component_query(
-            evo,
-            queried_knowledge_v2,
-            self.settings.v2_query_component_limit,
-            knowledge_sampler=conf_knowledge_sampler,
-        )
-        queried_knowledge_v2 = self.error_query(
-            evo,
-            queried_knowledge_v2,
-            self.settings.v2_query_error_limit,
-            knowledge_sampler=conf_knowledge_sampler,
-        )
+        # Knowledge retrieval is auxiliary: on failure (e.g. embedding API
+        # rejects an input) return empty knowledge instead of killing the
+        # whole mining loop.
+        try:
+            queried_knowledge_v2 = self.former_trace_query(
+                evo,
+                queried_knowledge_v2,
+                self.settings.v2_query_former_trace_limit,
+                self.settings.v2_add_fail_attempt_to_latest_successful_execution,
+            )
+            queried_knowledge_v2 = self.component_query(
+                evo,
+                queried_knowledge_v2,
+                self.settings.v2_query_component_limit,
+                knowledge_sampler=conf_knowledge_sampler,
+            )
+            queried_knowledge_v2 = self.error_query(
+                evo,
+                queried_knowledge_v2,
+                self.settings.v2_query_error_limit,
+                knowledge_sampler=conf_knowledge_sampler,
+            )
+        except Exception as e:
+            from rdagent.log import rdagent_logger as _logger
+
+            _logger.warning(f"Knowledge query failed (non-fatal, returning empty knowledge): {e}")
         return queried_knowledge_v2
 
     def analyze_component(
