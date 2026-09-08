@@ -10,6 +10,23 @@ from rdagent.log import rdagent_logger as logger
 from rdagent.oai.llm_utils import APIBackend
 
 
+def zhipu_embedding_safe_truncate(text: str, budget: int = 8000) -> str:
+    """
+    Truncate text so the Zhipu embedding-3 API accepts it.
+
+    Zhipu rejects inputs above ~4096 tokens with HTTP 400 code 1210
+    ("API 调用参数有误"): measured boundaries are ~9.0k ASCII chars and
+    ~4.0k CJK chars. Weight CJK chars 2.25x ASCII and keep the weighted
+    length under `budget`, which stays safely below both boundaries.
+    """
+    weighted = 0
+    for i, c in enumerate(text):
+        weighted += 2.25 if "\u4e00" <= c <= "\u9fff" else 1
+        if weighted > budget:
+            return text[:i]
+    return text
+
+
 class KnowledgeMetaData:
     def __init__(self, content: str = "", label: str = None, embedding=None, identity=None):
         self.label = label
@@ -45,7 +62,9 @@ class KnowledgeMetaData:
 
         """
         if self.embedding is None:
-            self.embedding = APIBackend().create_embedding(input_content=self.content)
+            self.embedding = APIBackend().create_embedding(
+                input_content=zhipu_embedding_safe_truncate(self.content)
+            )
 
     def from_dict(self, data: dict):
         for key, value in data.items():
@@ -64,7 +83,8 @@ def contents_to_documents(contents: List[str], label: str = None) -> List[Docume
     size = 16
     embedding = []
     for i in range(0, len(contents), size):
-        embedding.extend(APIBackend().create_embedding(input_content=contents[i : i + size]))
+        batch = [zhipu_embedding_safe_truncate(c) for c in contents[i : i + size]]
+        embedding.extend(APIBackend().create_embedding(input_content=batch))
     docs = [Document(content=c, label=label, embedding=e) for c, e in zip(contents, embedding)]
     return docs
 

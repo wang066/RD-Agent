@@ -185,10 +185,16 @@ class RAGEvoAgent(EvoAgent[RAGEvaluator, ASpecificEvolvableSubjects], Generic[AS
 
                 # 6. knowledge self-evolving
                 if self.knowledge_self_gen and self.rag is not None:
-                    with FileLock(self.filelock_path) if self.enable_filelock else nullcontext():  # type: ignore[arg-type]
-                        self.rag.load_dumped_knowledge_base()
-                        self.rag.generate_knowledge(self.evolving_trace)
-                        self.rag.dump_knowledge_base()
+                    # The knowledge graph is an auxiliary optimization; a
+                    # failure here (e.g. embedding API rejects an input) must
+                    # not kill the whole mining loop.
+                    try:
+                        with FileLock(self.filelock_path) if self.enable_filelock else nullcontext():  # type: ignore[arg-type]
+                            self.rag.load_dumped_knowledge_base()
+                            self.rag.generate_knowledge(self.evolving_trace)
+                            self.rag.dump_knowledge_base()
+                    except Exception as e:
+                        logger.warning(f"Knowledge self-evolving failed (non-fatal): {e}")
 
                 yield evo  # yield the control to caller for process control and logging.
 
