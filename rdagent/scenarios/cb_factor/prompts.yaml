@@ -72,6 +72,14 @@ cb_factor_interface: |-
   - Factor values must vary cross-sectionally (a constant factor is worthless).
   - Prefer robust formulations: clip/winsorize extreme values, use ranks or ratios where
     scale-invariant comparison matters.
+  - MEMORY BUDGET ~4 GB: the evaluator runs your module under a hard memory cap and the
+    MemoryError traceback is returned as an execution failure. Never pivot/unstack the
+    full panel (trade_date x ts_code); process per bond instead - sort by (ts_code,
+    trade_date) and use df.groupby('ts_code', sort=False) with vectorized
+    rolling/shift/diff inside each group. del intermediate frames once consumed, cast
+    large intermediate numeric arrays to float32, and avoid patterns that materialize
+    one copy per group (e.g. apply/transform with a lambda across ~970 groups). Never
+    catch MemoryError - receiving it means the construction itself must be restructured.
   - The __main__ block MUST be exactly as above (it is executed by the evaluator to
     produce result.h5; the evaluator reads result.h5 as the factor values).
 

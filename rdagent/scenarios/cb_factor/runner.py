@@ -24,6 +24,11 @@ from rdagent.utils.agent.tpl import T
 
 CB_PROP_SETTING = None  # set lazily to avoid import cycle
 
+# Memory-capped launcher shared with the CoSTEER evaluator's execution point
+# (RLIMIT_AS via CB_FACTOR_MEM_LIMIT_GB, default 6 GB); resolved without
+# importing the factor_coder package to keep this module's import graph flat.
+_RLIMIT_EXEC_PY = Path(__file__).resolve().parents[2] / "components" / "coder" / "factor_coder" / "_rlimit_exec.py"
+
 
 class CBFactorRunner:
     """Executes factor tasks and produces evaluation results."""
@@ -251,7 +256,7 @@ print("OK", len(out))
 """
         try:
             res = subprocess.run(
-                [sys.executable, "-c", runner_script],
+                [sys.executable, str(_RLIMIT_EXEC_PY), "-c", runner_script],
                 capture_output=True,
                 text=True,
                 timeout=self.setting.execution_timeout,

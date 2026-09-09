@@ -71,5 +71,13 @@ class CBFactorSettings(BasePropSetting):
     execution_timeout: int = 1200
     eval_timeout: int = 1800
 
+    # memory cap (GB, RLIMIT_AS) for LLM-generated factor subprocesses at BOTH
+    # execution points (components/coder/factor_coder/factor.py evaluator and
+    # runner._execute_factor). The wrapper _rlimit_exec.py reads the same env
+    # var directly - the duplicated default is intentional so the wrapper stays
+    # import-light; 0 disables. Snapshot build and IC-eval subprocesses are
+    # trusted code and deliberately uncapped (eval loads ~2 GB month-end caches).
+    mem_limit_gb: float = 6.0
+
 
 CB_FACTOR_SETTING = CBFactorSettings()

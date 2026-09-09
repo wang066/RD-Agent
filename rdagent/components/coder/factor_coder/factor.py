@@ -16,6 +16,10 @@ from rdagent.core.experiment import Experiment, FBWorkspace
 from rdagent.core.utils import cache_with_pickle
 from rdagent.oai.llm_utils import md5_hash
 
+# Memory-capped launcher for LLM-generated factor code (RLIMIT_AS via
+# CB_FACTOR_MEM_LIMIT_GB, default 6 GB). See _rlimit_exec.py docstring.
+_RLIMIT_EXEC_PY = Path(__file__).parent / "_rlimit_exec.py"
+
 
 class FactorTask(CoSTEERTask):
     # TODO:  generalized the attributes into the Task
@@ -161,7 +165,7 @@ class FactorFBWorkspace(FBWorkspace):
 
             try:
                 subprocess.check_output(
-                    f"{FACTOR_COSTEER_SETTINGS.python_bin} {execution_code_path}",
+                    f"{FACTOR_COSTEER_SETTINGS.python_bin} {_RLIMIT_EXEC_PY} {execution_code_path}",
                     shell=True,
                     cwd=self.workspace_path,
                     stderr=subprocess.STDOUT,
