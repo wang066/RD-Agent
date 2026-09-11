@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import time
 from io import StringIO
 from pathlib import Path
 from typing import Any
@@ -42,6 +43,10 @@ class CBFactorRunner:
         self.output_dir = Path(self.setting.factor_output_path or self.setting.factor_warehouse_path)
         self.factor_dir.mkdir(parents=True, exist_ok=True)
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        # P5 gate caches (2026-09-11): worker-local engine registry and the
+        # frozen dead-axis IC-rhythm reference set.
+        self._engine_registry_obj = None
+        self._dead_axis_refs_cache = None
 
     # ---------------------------------------------------------------- data
     def _ensure_data_snapshot(self) -> Path:
@@ -273,7 +278,11 @@ print("OK", len(out))
 
     # ------------------------------------------------------------ evaluation
     def _evaluate_factor(
-        self, factor_name: str, vals: pd.DataFrame, extra_refs: dict[str, pd.DataFrame] | None = None
+        self,
+        factor_name: str,
+        vals: pd.DataFrame,
+        extra_refs: dict[str, pd.DataFrame] | None = None,
+        code: str | None = None,
     ) -> dict:
         """Evaluate on a scratch copy, then land or quarantine the factor.
 
@@ -285,10 +294,50 @@ print("OK", len(out))
         extra_refs). Only non-redundant factors are written to the output dir;
         redundant ones are quarantined with an explicit veto message that
         flows back into the evolution feedback (2026-09-05 P0 fixes D1/D2/D3;
-        2026-09-06 P2: tier1 3->10 exposures + within-batch twin guard).
+        2026-09-06 P2: tier1 3->10 exposures + within-batch twin guard;
+        2026-09-11 P5: pseudo-wide-section gate before evaluation, plus
+        dead-axis IC-rhythm and construction-diversity gates that need the
+        generated factor.py via `code`).
         """
         matrix = vals.pivot(index="trade_date", columns="ts_code", values="factor_value")
         matrix = matrix.sort_index()
+
+        # P5 gate 3 - pseudo-wide sections (cohort step functions) are caught
+        # BEFORE the expensive IC eval: they are not factors at all.
+        from rdagent.scenarios.cb_factor import engine_check as ec
+
+        pseudo_wide = ec.pseudo_wide_section(
+            matrix,
+            abs_nunique=self.setting.pseudo_wide_abs_nunique,
+            ratio=self.setting.pseudo_wide_ratio,
+            month_frac=self.setting.pseudo_wide_month_frac,
+            min_evolution=self.setting.pseudo_wide_min_evolution,
+            abs_frac=self.setting.pseudo_wide_abs_frac,
+        )
+        if pseudo_wide.get("flag"):
+            rejected_dir = Path(self.setting.rejected_output_path)
+            rejected_dir.mkdir(parents=True, exist_ok=True)
+            out_path = rejected_dir / f"{factor_name}.parquet"
+            matrix.to_parquet(out_path)
+            veto = (
+                "PSEUDO_WIDE_SECTION: month-end cross-sections carry (almost) no "
+                f"variation (degenerate_frac={pseudo_wide.get('degenerate_frac')}, "
+                f"bond_evolution={pseudo_wide.get('bond_evolution')}); quarantined "
+                "without evaluation. A cohort step function is not a factor - the "
+                "cross-section must rank bonds against EACH OTHER."
+            )
+            metrics = {
+                "factor": factor_name,
+                "rejected": veto,
+                "pseudo_wide": pseudo_wide,
+                "accepted": False,
+                "output_path": str(out_path),
+            }
+            ec.append_event(self._engine_event_log_path(), {
+                "ts": time.time(), "event": "pseudo_wide", "factor": factor_name,
+                **{k: v for k, v in pseudo_wide.items() if k != "flag"},
+            })
+            return metrics
         # The eval subprocess runs with cwd=myakshare_path for ic_analyzer
         # imports; scratch/cache paths must therefore be absolute or they
         # resolve against the wrong repo (2026-09-06: relative eval_scratch
@@ -428,6 +477,13 @@ elif _exposures:
     tier1_fields["tier1_exposures"] = "(no month met the >=50 bond floor)"
 row = dict(summary)
 row.update(tier1_fields)
+# P5: ship the monthly IC series out of the eval subprocess (rounded floats;
+# NaN -> null) - the dead-axis rhythm check and the 2D engine-cap rule both
+# consume it.
+row["ic_series"] = [
+    [int(r["trade_date"]), None if pd.isna(r["IC"]) else round(float(r["IC"]), 6)]
+    for _, r in ic_series.iterrows()
+]
 print(json.dumps(row, default=str))
 """
         res = subprocess.run(
@@ -440,29 +496,120 @@ print(json.dumps(row, default=str))
         if res.returncode != 0:
             raise RuntimeError(f"IC evaluation failed: {(res.stderr or res.stdout)[-1500:]}")
         metrics = json.loads(res.stdout.strip().splitlines()[-1])
+        metrics.setdefault("factor", factor_name)
+        ic_series = metrics.pop("ic_series", [])
 
         # Value-level dedup against the reference set (warehouse + accepted
-        # trial factors + same-batch siblings accepted earlier this round),
-        # then ENFORCE the verdict: redundant factors are quarantined and
-        # never enter the warehouse/output dir.
+        # trial factors + same-batch siblings accepted earlier this round).
         metrics.update(self._redundancy_check(factor_name, matrix, extra_refs=extra_refs))
-        if metrics.get("is_redundant"):
-            rejected_dir = Path(self.setting.rejected_output_path)
-            rejected_dir.mkdir(parents=True, exist_ok=True)
-            out_path = rejected_dir / f"{factor_name}.parquet"
-            matrix.to_parquet(out_path)
+
+        # ---- P5 gates (2026-09-11) -------------------------------------------
+        # dead-axis IC-rhythm reskin (single-layer conviction BY DESIGN: the
+        # frozen reference set carries the prior dead-axis verdict, rhythm
+        # similarity transfers it; two-sided - mirrors ride the same exposure)
+        dead_axis_note = None
+        refs = self._dead_axis_refs()
+        if refs and ic_series:
+            da = ec.dead_axis_hit(
+                ic_series, refs,
+                self.setting.dead_axis_ic_threshold,
+                self.setting.rhythm_min_months,
+            )
+            metrics["dead_axis_rhythm"] = da
+        # construction diversity: complexity ceiling + 2D blueprint cap
+        engine_fields = {}
+        if code:
+            sk = ec.skeleton_keys(code, self.setting.atom_components)
+            sk["family"] = ec.detect_family(code)
+            engine_fields = sk
+
+        complexity_over = bool(
+            code and engine_fields["complexity_score"] > self.setting.complexity_max_score
+        )
+        engine_capped = False
+        if not complexity_over:
+            cap_state = self._engine_registry().cap_state(
+                ic_series,
+                self.setting.engine_family_cap,
+                self.setting.rhythm_exemption_threshold,
+                self.setting.rhythm_min_months,
+            )
+            engine_fields["cap_state"] = cap_state
+            engine_capped = bool(cap_state.get("capped"))
+        if engine_fields:
+            metrics["engine"] = engine_fields
+
+        if complexity_over:
+            veto = (
+                f"COMPLEXITY_CEILING: AST complexity {engine_fields['complexity_score']} > "
+                f"{self.setting.complexity_max_score} (clean-factor ceiling); quarantined. Do "
+                "NOT dodge the construction-diversity cap by stacking operators."
+            )
+        elif engine_capped:
+            cs = engine_fields["cap_state"]
+            veto = (
+                "RHYTHM_CAP: this factor's monthly-IC rhythm already matches "
+                f"{cs.get('count')} accepted factor(s) within "
+                f"{self.setting.engine_cap_window_hours:.0f}h (closest "
+                f"'{(cs.get('closest') or {}).get('name')}' at "
+                f"{(cs.get('closest') or {}).get('rhythm_corr')}; per-worker cap "
+                f"{self.setting.engine_family_cap}); quarantined. Same construction AND "
+                "same rhythm = a re-roll of the same bet; vary the economics so the "
+                "bet wins/loses in different months, or change economic driver."
+            )
+        elif (
+            metrics.get("dead_axis_rhythm", {}).get("hit")
+            and self.setting.dead_axis_ic_mode == "enforce"
+        ):
+            da = metrics["dead_axis_rhythm"]
+            veto = (
+                f"DEAD_AXIS_RESKIN: monthly-IC rhythm corr {da.get('ic_rhythm_corr')} with "
+                f"'{da.get('closest_ref')}' (a factor already REJECTed for dead-axis "
+                "membership); quarantined. Rotating the statistic (HHI / entropy / "
+                "concentration / burst coordination / participation covariance / ...) "
+                "does not change the dead axis."
+            )
+            dead_axis_note = da
+        elif metrics.get("is_redundant"):
             twin_note = " (same-batch twin)" if metrics.get("twin_in_batch") else ""
-            metrics["rejected"] = (
+            veto = (
                 f"REDUNDANT{twin_note} with '{metrics.get('closest_factor')}' "
                 f"(mean|corr|={metrics.get('max_abs_corr')} >= {self.setting.redundancy_threshold}); "
                 "quarantined, NOT added to the factor warehouse. Do not "
                 "re-parameterize this family; propose a different economic axis."
             )
         else:
+            veto = None
+
+        if veto:
+            rejected_dir = Path(self.setting.rejected_output_path)
+            rejected_dir.mkdir(parents=True, exist_ok=True)
+            out_path = rejected_dir / f"{factor_name}.parquet"
+            matrix.to_parquet(out_path)
+            metrics["rejected"] = veto
+        else:
             out_path = self.output_dir / f"{factor_name}.parquet"
             matrix.to_parquet(out_path)
             metrics["rejected"] = None
+            # the rhythm cap needs every accepted factor's IC series, even
+            # when the source code was unavailable for fingerprinting
+            self._engine_registry().add(
+                factor_name,
+                engine_fields.get("l0_signature", ""),
+                engine_fields.get("l1_blueprint", ""),
+                engine_fields.get("family"),
+                ic_series,
+            )
         metrics["output_path"] = str(out_path)
+        metrics["accepted"] = veto is None
+        ec.append_event(self._engine_event_log_path(), {
+            "ts": time.time(),
+            "event": "accepted" if veto is None else str(veto).split(":")[0],
+            "factor": factor_name,
+            **({"blueprint": engine_fields.get("l1_blueprint"),
+                "family": engine_fields.get("family"),
+                "complexity": engine_fields.get("complexity_score")} if code else {}),
+        })
 
         # absorbed-by-style flag: only meaningful with enough tier1 months.
         if metrics.get("tier1_n_months") is not None and metrics["tier1_n_months"] >= 24:
@@ -483,6 +630,32 @@ print(json.dumps(row, default=str))
         if str(out) != str(self.factor_dir):
             dirs.append(out)
         return dirs
+
+    # ------------------------------------------------------- P5 gate helpers
+    def _engine_event_log_path(self) -> Path:
+        """Shared append-only observability log (myAKShare bind mount is the
+        only path all three workers see; the gitignore volumes are NOT
+        shared - verified 2026-09-11)."""
+        return Path(self.setting.myakshare_path) / "git_ignore_folder" / "engine_events.jsonl"
+
+    def _engine_registry(self):
+        if self._engine_registry_obj is None:
+            from rdagent.scenarios.cb_factor.engine_check import EngineRegistry
+
+            self._engine_registry_obj = EngineRegistry(
+                Path(self.setting.engine_registry_path).resolve(),
+                window_hours=self.setting.engine_cap_window_hours,
+            )
+        return self._engine_registry_obj
+
+    def _dead_axis_refs(self) -> dict:
+        if self._dead_axis_refs_cache is None:
+            from rdagent.scenarios.cb_factor.engine_check import load_dead_axis_refs
+
+            self._dead_axis_refs_cache = load_dead_axis_refs(
+                Path(__file__).resolve().parent / "data" / "dead_axis_ic_refs.json"
+            )
+        return self._dead_axis_refs_cache
 
     def _redundancy_check(
         self,
@@ -660,11 +833,11 @@ print(json.dumps(row, default=str))
                 continue
             try:
                 metrics = self._evaluate_factor(
-                    task.factor_name, vals, extra_refs=batch_accepted
+                    task.factor_name, vals, extra_refs=batch_accepted, code=code
                 )
                 metrics["error"] = None
                 rows.append(metrics)
-                if not metrics.get("is_redundant"):
+                if metrics.get("accepted"):
                     # visible as a dedup reference for same-batch siblings
                     batch_accepted[task.factor_name] = vals.pivot(
                         index="trade_date", columns="ts_code", values="factor_value"
@@ -704,6 +877,7 @@ class CBFactorExperiment2Feedback(Experiment2Feedback):
         # max_colwidth in fmt(), which historically let clone vetoes slip out
         # of the feedback text unnoticed (2026-09-06 P2 fix).
         veto_lines: list[str] = []
+        caution_lines: list[str] = []
         if isinstance(current, pd.DataFrame) and not current.empty:
             for _, r in current.iterrows():
                 rej = r.get("rejected")
@@ -715,11 +889,27 @@ class CBFactorExperiment2Feedback(Experiment2Feedback):
                         f"(re-skin of known style exposures; tier1_retention="
                         f"{r.get('tier1_retention')})"
                     )
+                else:
+                    da = r.get("dead_axis_rhythm")
+                    if isinstance(da, dict) and da.get("hit"):
+                        # soft-mode caution (P5: dead-axis enforcement failed
+                        # its calibration gate; the flag still feeds back)
+                        caution_lines.append(
+                            f"- {r.get('factor')}: CAUTION monthly-IC rhythm corr "
+                            f"{da.get('ic_rhythm_corr')} with '{da.get('closest_ref')}' "
+                            "(a REJECTed dead-axis factor). Verify the economic driver "
+                            "is genuinely different, not a statistic re-skin."
+                        )
         veto_block = ""
         if veto_lines:
             veto_block = (
                 "\n\nVETOED / ABSORBED this round (do NOT re-propose these axes "
                 "and do NOT re-parameterize the same family):\n" + "\n".join(veto_lines)
+            )
+        if caution_lines:
+            veto_block += (
+                "\n\nCAUTION (not vetoed, but verify the driver is genuinely "
+                "different):\n" + "\n".join(caution_lines)
             )
 
         combined = (

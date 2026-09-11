@@ -79,5 +79,54 @@ class CBFactorSettings(BasePropSetting):
     # trusted code and deliberately uncapped (eval loads ~2 GB month-end caches).
     mem_limit_gb: float = 6.0
 
+    # ------------------------------------------------------------------
+    # P5 construction-diversity / dead-axis-rhythm / data-hygiene gates
+    # (2026-09-11; evidence: batch8 four-track validation). Thresholds are
+    # FROZEN by the batch8 offline replay (_p5_offline_replay.py on the host)
+    # before deployment and must not be re-tuned against live results.
+    # The three workers do NOT share the gitignore volume, so caps are
+    # per-worker: engine_family_cap=1 x 3 workers ~= 3 per host-side batch.
+    engine_family_cap: int = 1
+    engine_cap_window_hours: float = 24.0
+    """Rhythm cap (v3): max accepted factors whose monthly-IC rhythm matches
+    the candidate, per worker per window. 3 workers ~= 3 per host batch."""
+    atom_components: str = (
+        "rolling,ewm,shift,diff,pct_change,rank,quantile,clip,winsorize,zscore,"
+        "z_scale,standardize,log,exp,sqrt,abs,sign,tanh,mean,std,var,median,sum,"
+        "cumsum,ffill,bfill,fillna,dropna,reset_index,set_index"
+    )
+    """Fixed component list collapsed to ATOM in the blueprint key (L1). Do not
+    hand-tune per replay - changing this set changes cap semantics. Signatures
+    and tags are recorded for audit; they do NOT gate (calibration: 9/14
+    recall, 12.5% false merge - statement re-decomposition defeats AST keys)."""
+    rhythm_exemption_threshold: float = 0.5
+    """Rhythm-cap threshold: |Spearman| of monthly IC vs an accepted window
+    sibling >= this counts as the same bet. Calibration gap (batch8 replay):
+    re-rolls >=0.79 (z_gap 0.796, chase<->upvol -0.821), legitimate same-mold
+    family applications <=0.41, random cross pairs median 0.109 / p90 0.381."""
+    rhythm_min_months: int = 24
+    complexity_max_score: float = 80.0
+    """AST op nodes + non-trivial numeric constants. Frozen at the batch8
+    clean-factor MAX (p90=51.5 would have rejected 6 clean shapes; the
+    ceiling is prophylactic against operator-stacking, not discriminative)."""
+    dead_axis_ic_threshold: float = 0.65
+    """|Spearman| of monthly-IC rhythm vs the frozen dead-axis reference set."""
+    dead_axis_ic_mode: str = "flag"
+    """flag = soft mode (CAUTION feedback only) - the MANDATORY fallback: the
+    batch8 calibration could not meet the enforce gate (LOO recall max 8/18
+    at any threshold with clean FP <=10%). enforce = quarantine+veto."""
+    engine_registry_path: str = "git_ignore_folder/engine_registry.json"
+    """Worker-local registry (volume-backed); accepted events also go to the
+    shared append-only log at <myakshare_path>/git_ignore_folder/engine_events.jsonl."""
+    pseudo_wide_ratio: float = 0.1
+    pseudo_wide_abs_nunique: int = 10
+    pseudo_wide_month_frac: float = 0.5
+    pseudo_wide_min_evolution: float = 3.0
+    pseudo_wide_abs_frac: float = 0.65
+    """Discrete-but-time-varying exemption: median per-bond across-month
+    nunique >= this means the values evolve (not a cohort step function);
+    degenerate_frac >= abs_frac is pseudo-wide regardless (newbond 0.702 vs
+    intent_state 0.485 vs next candidate 0.371 on batch8)."""
+
 
 CB_FACTOR_SETTING = CBFactorSettings()

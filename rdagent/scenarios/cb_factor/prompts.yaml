@@ -170,8 +170,13 @@ cb_factor_dead_axes: |-
   - Low-premium conditioned stock-momentum transmission (precliff/turn-excess
     family): the premium information does not condition on stock momentum
     (three independent falsifications).
-  - CB-vs-stock attention / activity-gap reversal (relative turnover,
-    lead-lag asymmetry): re-skins of turnover_ratio momentum.
+  - CB-vs-stock attention / activity-gap reversal: DEAD AS A FAMILY, not per
+    statistic. Any construction whose INPUT is an activity/volume distribution
+    SHAPE (turnover/vol/amount concentration: HHI, entropy, time-clustering,
+    burst coordination, participation covariance, abnormal-share levels) and
+    whose DIRECTION bets on reversal is a re-skin and is now rejected
+    MECHANICALLY (monthly-IC rhythm check against the dead-axis reference
+    set). Renaming the statistic does not change the axis.
   - Put-zone / put-rebound event-conditioned reversal (all window/gate
     variants): event samples too thin, OOS flip.
   - Capture-asymmetry reversal (up/down capture gaps, ATM-gated variants):
@@ -179,6 +184,22 @@ cb_factor_dead_axes: |-
     still collapsed out-of-sample.
   - Term/vol premium richness and maturity-anchor catch-up: absorbed by
     years_to_maturity + volatility exposures.
+
+cb_factor_diversity_rules: |-
+  Construction diversity gates (mechanically enforced since 2026-09-11; the
+  batch8 audit showed 14 of 62 factors came from three shared code engines):
+  - ENGINE CAP: at most one accepted factor per construction BLUEPRINT (how
+    components are assembled; rolling/rank/zscore atoms are free parts) per
+    worker per 24h WHEN its monthly-IC rhythm matches an already-accepted
+    sibling (|Spearman| >= 0.5). Same assembly with a genuinely different
+    rhythm is exempt - vary the ECONOMICS, not the mold.
+  - COMPLEXITY CEILING: an AST operation budget at the clean-factor p90;
+    stacking operators to dodge the cap is itself rejected.
+  - PSEUDO-WIDE SECTIONS are quarantined before evaluation: month-end
+    cross-sections with <10 distinct values on half the month-ends (cohort
+    step functions) do not rank bonds against each other and are not factors.
+  - DEAD-AXIS RESKINS are caught by IC-rhythm correlation against REJECTed
+    factors even when the code and the values look fresh.
 
 cb_factor_simulator: |-
   The runner evaluates your factor on a SCRATCH COPY first, then decides landing:

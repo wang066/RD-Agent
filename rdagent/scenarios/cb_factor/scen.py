@@ -35,6 +35,7 @@ class CBFactorScenario(Scenario):
         self._interface = deepcopy(T(".prompts:cb_factor_interface").r())
         self._simulator = deepcopy(T(".prompts:cb_factor_simulator").r())
         self._dead_axes = deepcopy(T(".prompts:cb_factor_dead_axes").r())
+        self._diversity_rules = deepcopy(T(".prompts:cb_factor_diversity_rules").r())
         self._report_context = self._load_report_context()
         self._semantic_map_cache: str | None = None
         self._performance_digest_cache: str | None = None
@@ -286,6 +287,9 @@ The evaluator that will judge your factor:
 DEAD economic axes (independently falsified; proposing them in any
 parameterization WILL be rejected - choose a different economic driver):
 {self._dead_axes}
+Construction diversity gates (mechanically enforced; same mold + same
+rhythm = rejected; vary the economics, not the mold):
+{self._diversity_rules}
 Existing factor map with economic logic (avoid duplicating these IDEAS):
 {self.existing_factors}
 
