@@ -152,7 +152,25 @@ else:
 print(f"accept branch OK: pit=clean, screen.pass={screen['pass']}, "
       f"status={m3['status']}, failed='{screen['failed']}'")
 
-# ---------------- 4. semantics-versioned caches ----------------
+# ---------------- 5. dedup_first: redundant factors skip the IC eval -------
+runner.setting.redundancy_threshold = 0.7  # restore (case 3 raised it to 1.5)
+runner.setting.dedup_first = True
+import time as _time
+_t0 = _time.time()
+m4 = runner._evaluate_factor(TWIN + "_df", load_vals(twin_path))
+elapsed = _time.time() - _t0
+assert m4.get("is_redundant") is True and m4.get("closest_factor") in (TWIN, TWIN_TARGET), (
+    m4.get("closest_factor"),
+)
+assert m4.get("status") == "DIAGNOSTIC_ONLY", m4.get("status")
+assert "BEFORE evaluation" in str(m4.get("rejected")), m4.get("rejected")
+assert "IC_mean" not in m4, "dedup_first must not pay for the IC eval"
+assert elapsed < 60, f"dedup_first path too slow: {elapsed:.1f}s"
+assert (SBP / "rej" / f"{TWIN}_df.parquet").exists()
+print(f"dedup_first OK: twin quarantined pre-eval in {elapsed:.1f}s (no IC fields)")
+runner.setting.dedup_first = False
+
+# ---------------- 6. semantics-versioned caches ----------------
 fwd_dir = SBP / "cache" / "forward_returns"
 assert any("tail_nan" in p.name or ("__f" in p.name) for p in fwd_dir.glob("h20_2*.parquet")), list(fwd_dir.glob('*'))
 no_files = list(fwd_dir.glob("h20_no_*.parquet"))

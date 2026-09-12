@@ -125,6 +125,12 @@ class CBFactorSettings(BasePropSetting):
     """0 = legacy (model-provided factor list); 1 = strictly one factor per
     round (rollout value)."""
 
+    # --- 2026-09-12 batch-4 (speed: cheap gates first), default OFF
+    dedup_first: bool = False
+    """Run the redundancy check BEFORE the IC-eval subprocess: a redundant
+    factor (~85% of historical rejections) is quarantined without paying for
+    the eval. Statistical口径 unchanged (same _corr_profile, same refs)."""
+
     # tier1 residual IC exposure set (2026-09-06: 3 -> 10 factors). These are
     # the ten style exposures that killed every strong-looking candidate in
     # the five-batch independent validation (the redemption-uncertainty axis

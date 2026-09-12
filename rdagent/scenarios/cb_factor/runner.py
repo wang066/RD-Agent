@@ -451,6 +451,42 @@ print("OK", len(out))
                 **{k: v for k, v in pseudo_wide.items() if k != "flag"},
             })
             return metrics
+        # batch-4 cheap-gate ordering (dedup_first): quarantine redundant
+        # factors BEFORE paying for the IC-eval subprocess (~85% of historical
+        # rejections were redundant). Same _corr_profile, same reference set -
+        # the statistical口径 is unchanged, only the cost order moves.
+        early_redundancy: dict | None = None
+        if bool(getattr(self.setting, "dedup_first", False)):
+            early_redundancy = self._redundancy_check(
+                factor_name, matrix, extra_refs=extra_refs
+            )
+            if early_redundancy.get("is_redundant"):
+                rejected_dir = Path(self.setting.rejected_output_path)
+                rejected_dir.mkdir(parents=True, exist_ok=True)
+                out_path = rejected_dir / f"{factor_name}.parquet"
+                matrix.to_parquet(out_path)
+                twin_note = " (same-batch twin)" if early_redundancy.get("twin_in_batch") else ""
+                veto = (
+                    f"REDUNDANT{twin_note} with '{early_redundancy.get('closest_factor')}' "
+                    f"(mean|corr|={early_redundancy.get('max_abs_corr')} >= "
+                    f"{self.setting.redundancy_threshold}); quarantined BEFORE evaluation "
+                    "(dedup_first). Do not re-parameterize this family; propose a "
+                    "different economic axis."
+                )
+                ec.append_event(self._engine_event_log_path(), {
+                    "ts": time.time(),
+                    "event": "REDUNDANT",
+                    "factor": factor_name,
+                })
+                return {
+                    "factor": factor_name,
+                    "rejected": veto,
+                    "accepted": False,
+                    "status": "DIAGNOSTIC_ONLY" if _v2 else None,
+                    "output_path": str(out_path),
+                    **early_redundancy,
+                }
+
         # The eval subprocess runs with cwd=myakshare_path for ic_analyzer
         # imports; scratch/cache paths must therefore be absolute or they
         # resolve against the wrong repo (2026-09-06: relative eval_scratch
@@ -795,7 +831,13 @@ print(json.dumps(row, default=str))
 
         # Value-level dedup against the reference set (warehouse + accepted
         # trial factors + same-batch siblings accepted earlier this round).
-        metrics.update(self._redundancy_check(factor_name, matrix, extra_refs=extra_refs))
+        # With dedup_first this is already computed (and passed) before the
+        # eval subprocess - reuse it instead of recomputing.
+        metrics.update(
+            early_redundancy
+            if early_redundancy is not None
+            else self._redundancy_check(factor_name, matrix, extra_refs=extra_refs)
+        )
 
         # ---- P5 gates (2026-09-11) -------------------------------------------
         # dead-axis IC-rhythm reskin (single-layer conviction BY DESIGN: the

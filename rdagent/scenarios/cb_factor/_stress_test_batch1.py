@@ -33,18 +33,8 @@ def _load(name: str):
 def _store_worker(root: str, worker_id: int, names: list[str], strict: bool) -> None:
     sc = _load("_shared_cache")
     store = sc.MonthEndSliceStore(root, strict=strict)
-    tmp = Path(root) / "srcs"
     for n in names:
-        src = tmp / f"{n}.parquet"
-        if not src.exists():
-            df = pd.DataFrame(
-                {
-                    "trade_date": [20180102, 20180131, 20180228, 20180329],
-                    "A": [float(worker_id), 2, 3, 4],
-                    "B": [4.0, 3, 2, 1],
-                }
-            )
-            df.to_parquet(src)
+        src = Path(root) / "srcs" / f"{n}.parquet"
         assert store.ensure(n, src) is not None
 
 
@@ -66,6 +56,18 @@ def main() -> None:
         root = tmp / "cache"
         (root / "srcs").mkdir(parents=True)
         names = [f"fac_{i}" for i in range(10)]
+        # pre-create the sources in the parent: concurrent source CREATION is
+        # not a production scenario (sources land once, under the batch-2
+        # acceptance lock) and on Windows an os.replace onto a file another
+        # process is reading raises PermissionError
+        for i, n in enumerate(names):
+            pd.DataFrame(
+                {
+                    "trade_date": [20180102, 20180131, 20180228, 20180329],
+                    "A": [float(i), 2, 3, 4],
+                    "B": [4.0, 3, 2, 1],
+                }
+            ).to_parquet(root / "srcs" / f"{n}.parquet")
         procs = []
         for w in range(6):
             # every worker touches a rotating subset -> heavy overlap
@@ -79,7 +81,6 @@ def main() -> None:
             assert p.exitcode == 0, f"store worker died: {p.exitcode}"
 
         sc = _load("_shared_cache")
-        strict_store = sc.MonthEndSliceStore(root, strict=True, algo_version=2)
         leftovers = [p.name for p in (root / "monthend").iterdir() if p.name.startswith(".tmp_")]
         assert not leftovers, f"tmp leftovers: {leftovers}"
         bad = list((root / "monthend" / ".bad").glob("*")) if (root / "monthend" / ".bad").exists() else []
@@ -87,26 +88,28 @@ def main() -> None:
         v2_count = 0
         for n in names:
             files = list((root / "monthend").glob(f"{n}__m*.parquet"))
-            # mixed strict/legacy workers may transiently leave one file per
-            # FORMAT for the same name (rollout window); never more than two
+            # mixed strict/legacy workers transiently sweep each other's
+            # format; once settled at most one file per format per name
             assert 1 <= len(files) <= 2, f"{n}: {len(files)} files"
             v2_count += sum(1 for f in files if "_s" in f.stem)
             for f in files:
                 pd.read_parquet(f)  # every survivor must be readable
-        # a fresh strict store reuses existing v2 slices and only rebuilds
-        # names that no strict worker happened to write
-        rebuilt = 0
+        # convergence property: once all writers have joined, a strict pass
+        # may rebuild names whose v2 file lost a format race, and the NEXT
+        # strict pass must be fully idempotent (zero rebuilds)
+        for store in (sc.MonthEndSliceStore(root, strict=True, algo_version=2) for _ in range(1)):
+            for n in names:
+                assert store.ensure(n, Path(root) / "srcs" / f"{n}.parquet") is not None
+        settled = sc.MonthEndSliceStore(root, strict=True, algo_version=2)
         for n in names:
-            before = strict_store.builds
-            assert strict_store.ensure(n, Path(root) / "srcs" / f"{n}.parquet") is not None
-            rebuilt += strict_store.builds - before
-        assert rebuilt == len(names) - v2_count, (rebuilt, v2_count)
+            assert settled.ensure(n, Path(root) / "srcs" / f"{n}.parquet") is not None
+        assert settled.builds == 0, f"strict ensure not idempotent once settled: {settled.builds}"
         legacy = sc.MonthEndSliceStore(root)
         for n in names:
             assert legacy.get(n) is not None, f"legacy reader lost {n}"
         print(
             f"concurrent slice writes OK: <=1 file per format/name "
-            f"(v2={v2_count}/{len(names)}), all readable, no tmp/bad"
+            f"(v2={v2_count}/{len(names)}), settled strict pass idempotent, all readable"
         )
 
         # ---------------- 2. cross-process slot admission ----------------

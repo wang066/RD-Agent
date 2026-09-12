@@ -223,14 +223,19 @@ class MonthEndSliceStore:
             tmp = self.dir / f".tmp_{final.name}.{os.getpid()}.parquet"
             df.to_parquet(tmp)
             os.replace(tmp, final)
-        for old in self._candidates(name):
+        # ALWAYS sweep other keys for this name (including other formats
+        # written concurrently by workers in a different mode); skipping this
+        # on the exists-early-return left up to one stale file per format
+        for old in self.dir.glob(f"{name}__m*.parquet"):
             if old != final:
                 try:
                     old.unlink()
                 except OSError:
                     pass
         if self._index is not None:
-            self._index.setdefault(name, {})[(int(mtime_s), int(size) if self.strict else None, int(ver) if self.strict else None)] = final
+            # the sweep leaves exactly one file for this name on disk
+            key = (int(mtime_s), int(size) if self.strict else None, int(ver) if self.strict else None)
+            self._index[name] = {key: final}
         self._lru_insert(name, df)
         self._lru_keys[name] = (int(mtime_s), int(size), int(ver)) if self.strict else None
 
