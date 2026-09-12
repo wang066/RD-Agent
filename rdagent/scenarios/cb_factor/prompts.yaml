@@ -72,7 +72,9 @@ cb_factor_interface: |-
   - Factor values must vary cross-sectionally (a constant factor is worthless).
   - Prefer robust formulations: clip/winsorize extreme values, use ranks or ratios where
     scale-invariant comparison matters.
-  - MEMORY BUDGET ~4 GB: the evaluator runs your module under a hard memory cap and the
+  - MEMORY BUDGET ~1.5 GB working set (2026-09-12: hard RLIMIT is 2 GB; the
+    shared-cache refactor already removed the multi-GB evaluator overhead, so this
+    budget is all yours): the evaluator runs your module under a hard memory cap and the
     MemoryError traceback is returned as an execution failure. Never pivot/unstack the
     full panel (trade_date x ts_code); process per bond instead - sort by (ts_code,
     trade_date) and use df.groupby('ts_code', sort=False) with vectorized
