@@ -91,10 +91,16 @@ class HeavySlotLease:
         heartbeat_s: float = 20.0,
         poll_s: float = 2.0,
         holder: str | None = None,
+        prefix: str = "slot",
     ) -> None:
-        self.dir = Path(root) / "heavy_slots"
+        self.dir = Path(root)
+        if prefix == "slot":
+            self.dir = self.dir / "heavy_slots"
+        else:
+            self.dir = self.dir / "locks"
         self.dir.mkdir(parents=True, exist_ok=True)
         self.slots = int(slots)
+        self.prefix = prefix
         self.ttl_s = float(ttl_s)
         self.heartbeat_s = float(heartbeat_s)
         self.poll_s = float(poll_s)
@@ -122,7 +128,7 @@ class HeavySlotLease:
         deadline = time.monotonic() + float(timeout_s)
         while True:
             for i in range(self.slots):
-                path = self.dir / f"slot_{i}.lock"
+                path = self.dir / f"{self.prefix}_{i}.lock"
                 try:
                     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
                     os.close(fd)
