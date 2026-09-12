@@ -21,6 +21,11 @@ from rdagent.core.experiment import Experiment
 from rdagent.core.proposal import Experiment2Feedback, HypothesisFeedback, Trace
 from rdagent.log import rdagent_logger as logger
 from rdagent.oai.llm_utils import APIBackend
+from rdagent.scenarios.cb_factor._shared_cache import (
+    MonthEndSliceStore,
+    cbdaily_cache_path,
+    forward_returns_path,
+)
 from rdagent.utils.agent.tpl import T
 
 CB_PROP_SETTING = None  # set lazily to avoid import cycle
@@ -347,10 +352,16 @@ print("OK", len(out))
         scratch_parquet = scratch_dir / (factor_name + ".parquet")
         matrix.to_parquet(scratch_parquet)
 
-        _cbd = Path(self.setting.cbdaily_cache_path).resolve()
-        _cbd_cached = _cbd.with_name(
-            _cbd.stem + "_" + self.setting.start_date + "_" + self.setting.end_date
-        ).with_suffix(".parquet")
+        _cbd_cached = cbdaily_cache_path(
+            self.setting.shared_cache_root, self.setting.start_date, self.setting.end_date
+        )
+        _fwd_cached = forward_returns_path(
+            self.setting.shared_cache_root,
+            self.setting.holding_days,
+            self.setting.start_date,
+            self.setting.end_date,
+        )
+        _shared_root = Path(self.setting.shared_cache_root).resolve()
         eval_script = f"""
 import sys, json, os
 sys.path.insert(0, r"{self.setting.myakshare_path}")
@@ -358,18 +369,20 @@ sys.path.insert(0, r"{Path(self.setting.myakshare_path) / 'research_layer/factor
 import numpy as np
 import pandas as pd
 from scipy.stats import spearmanr
-from ic_analyzer import (load_cb_daily, compute_forward_returns,
+from ic_analyzer import (load_cb_daily, compute_forward_returns_vectorized,
                          get_month_end_dates, compute_ic_series, analyze_ic)
 root = r"{self.setting.myakshare_path}"
-# cb_daily is static history; cache it locally (loading ~100 monthly parquets
-# off the 9p mount dominates the eval time otherwise).
+# cb_daily is static history; cached in the SHARED cross-worker cache dir
+# (atomic write, one copy for all workers) so loading ~100 monthly parquets
+# off the 9p mount happens once per window, not per worker.
 _cache = r"{_cbd_cached}"
 if os.path.exists(_cache):
     cb_daily = pd.read_parquet(_cache)
 else:
     cb_daily = load_cb_daily(root, "{self.setting.start_date}", "{self.setting.end_date}")
-    os.makedirs(os.path.dirname(_cache), exist_ok=True)
-    cb_daily.to_parquet(_cache)
+    _tmp = _cache + ".tmp{{}}".format(os.getpid())
+    cb_daily.to_parquet(_tmp)
+    os.replace(_tmp, _cache)
 
 holding = {self.setting.holding_days}
 name = "{factor_name}"
@@ -378,9 +391,17 @@ if "trade_date" in matrix.columns:
     matrix = matrix.set_index("trade_date")
 matrix = matrix.apply(pd.to_numeric, errors="coerce").sort_index()
 
-# forward returns are computed ONCE and shared by the raw IC series and the
-# tier1 residual IC below.
-fwd = compute_forward_returns(cb_daily, holding)
+# forward returns are identical for every factor and worker: precomputed once
+# into the shared cache (vectorized, bounded memory) and reloaded here. Shared
+# by the raw IC series and the tier1 residual IC below.
+_fwd_cache = r"{_fwd_cached}"
+if os.path.exists(_fwd_cache):
+    fwd = pd.read_parquet(_fwd_cache)
+else:
+    fwd = compute_forward_returns_vectorized(cb_daily, holding)
+    _tmp = _fwd_cache + ".tmp{{}}".format(os.getpid())
+    fwd.to_parquet(_tmp)
+    os.replace(_tmp, _fwd_cache)
 month_ends = get_month_end_dates(cb_daily)
 ic_series = compute_ic_series(matrix, fwd, month_ends, holding)
 summary = analyze_ic(ic_series, name)
@@ -390,42 +411,39 @@ summary = analyze_ic(ic_series, name)
 # upgraded from the 3-exposure version). These ten are exactly the set that
 # absorbed every strong-looking candidate in the five-batch independent
 # validation, including the redemption-uncertainty axis (~90% of its IC).
-# Exposure month-end cross-sections are cached locally (keyed on file
-# inventory + mtimes) so repeated evaluations avoid the 9p mount.
-import pickle as _pkl
+# Exposure month-end cross-sections come from the SHARED slice cache (one
+# small parquet per factor, atomic writes): no multi-GB pickle loads here.
 EXPO_NAMES = "{self.setting.tier1_exposures}".split(",")
-_expo_cache = r"{Path(self.setting.exposure_cache_path).resolve()}"
+_expo_root = r"{_shared_root}"
 _wh_dir = r"{Path(self.setting.factor_warehouse_path).resolve()}"
-import os as _os
-_expo_files = {{}}
-for _n in EXPO_NAMES:
-    _p = _os.path.join(_wh_dir, _n.strip() + ".parquet")
-    if _os.path.exists(_p):
-        _expo_files[_n.strip()] = _p
-_inv = sorted((k, int(_os.path.getmtime(v))) for k, v in _expo_files.items())
-import hashlib as _hl
-_expo_key = _hl.md5(str(_inv).encode()).hexdigest()
+import os as _os, glob as _glob
 _exposures = {{}}
-if _os.path.exists(_expo_cache):
+for _n in EXPO_NAMES:
+    _n = _n.strip()
+    _p = _os.path.join(_wh_dir, _n + ".parquet")
+    if not _os.path.exists(_p):
+        continue
+    _cands = sorted(_glob.glob(_os.path.join(_expo_root, "monthend", _n + "__m*.parquet")))
+    if _cands:
+        _exposures[_n] = pd.read_parquet(_cands[-1])
+        continue
+    _m = pd.read_parquet(_p)
+    if "trade_date" in _m.columns:
+        _m = _m.set_index("trade_date")
+    _m = _m.apply(pd.to_numeric, errors="coerce").sort_index()
+    _m.index = _m.index.astype(int)
+    _md = pd.Series(_m.index.values)
+    _me = set(_md.groupby(_md // 100).max().tolist())
+    _slice = _m.loc[[d for d in _m.index if d in _me]].astype("float32")
+    _exposures[_n] = _slice
+    _dst = _os.path.join(_expo_root, "monthend", _n + "__m{{}}.parquet".format(int(_os.path.getmtime(_p))))
+    _os.makedirs(_os.path.dirname(_dst), exist_ok=True)
+    _tmp = _dst + ".tmp{{}}".format(_os.getpid())
+    _slice.to_parquet(_tmp)
     try:
-        _d = _pkl.loads(open(_expo_cache, "rb").read())
-        if _d.get("key") == _expo_key:
-            _exposures = _d["exposures"]
-    except Exception:
-        _exposures = {{}}
-if not _exposures and _expo_files:
-    for _n, _p in _expo_files.items():
-        _m = pd.read_parquet(_p)
-        if "trade_date" in _m.columns:
-            _m = _m.set_index("trade_date")
-        _m = _m.apply(pd.to_numeric, errors="coerce").sort_index()
-        _m.index = _m.index.astype(int)
-        _me_dates = pd.Series(_m.index.values)
-        _me = set(_me_dates.groupby(_me_dates // 100).max().tolist())
-        _exposures[_n] = _m.loc[[d for d in _m.index if d in _me]].astype("float32")
-    _os.makedirs(_os.path.dirname(_expo_cache), exist_ok=True)
-    with open(_expo_cache, "wb") as _fh:
-        _pkl.dump({{"key": _expo_key, "exposures": _exposures}}, _fh)
+        _os.replace(_tmp, _dst)
+    except OSError:
+        pass  # another worker wrote the same slice first; content identical
 ret_col = "fwd_ret_{{}}d".format(holding)
 tier1_ics = []
 tier1_expo_seen = {{}}
@@ -675,13 +693,12 @@ print(json.dumps(row, default=str))
         accepted earlier in the round (2026-09-06 P2 fix: identical twins
         generated in one round must not both land).
 
-        Month-end cross-sections of the whole reference set are cached in one
-        local pickle (keyed by the reference file inventory): reading ~300
-        parquets off the 9p mount every round was the single biggest I/O cost.
+        Month-end cross-sections of the whole reference set live in the shared
+        cross-worker slice cache (one small parquet per factor, atomic writes,
+        incremental by construction): reading the warehouse off the 9p mount
+        stays a one-off per newly landed factor instead of a full-inventory
+        rebuild whose multi-GB transient was the dominant OOM driver.
         """
-        import hashlib
-        import pickle as pkl
-
         import numpy as np
 
         threshold = self.setting.redundancy_threshold
@@ -705,28 +722,17 @@ print(json.dumps(row, default=str))
                 refs.setdefault(path.stem, path)
         names_now = sorted(refs)
 
-        cache_path = Path(self.setting.monthend_cache_path)
-        inv_key = hashlib.md5(",".join(names_now).encode()).hexdigest()
-
-        matrices: dict[str, pd.DataFrame] = {}
-        if cache_path.exists():
-            try:
-                data = pkl.loads(cache_path.read_bytes())
-                if data.get("key") == inv_key:
-                    matrices = data["matrices"]
-            except Exception:  # noqa: BLE001 - corrupt cache, rebuild below
-                matrices = {}
-        if not matrices and names_now:
-            logger.info("Building month-end factor cache (one-time)...")
-            for name, path in refs.items():
-                try:
-                    m = _normalize(pd.read_parquet(path))
-                    matrices[name] = _month_end_rows(m).astype("float32")
-                except Exception:  # noqa: BLE001
-                    continue
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            cache_path.write_bytes(pkl.dumps({"key": inv_key, "matrices": matrices}))
-            logger.info(f"Month-end cache ready: {len(matrices)} factors")
+        # Shared cross-worker slice cache (2026-09-12): missing slices are
+        # built one factor at a time (bounded transient), hot slices are
+        # served from a small in-process LRU, and only new warehouse files
+        # ever trigger work. Replaces the whole-inventory pickle cache.
+        store = MonthEndSliceStore(self.setting.shared_cache_root)
+        built = store.prebuild(refs)
+        if built:
+            logger.info(
+                f"Month-end slice cache: built {built} new slice(s), "
+                f"{len(names_now)} reference factors total"
+            )
 
         new_matrix = _normalize(new_matrix)
         # month-end dates present in the new factor
@@ -801,10 +807,12 @@ print(json.dumps(row, default=str))
                     }
                 )
 
-        for other_name, other in matrices.items():
+        for other_name in names_now:
             if other_name == factor_name:
                 continue
-            other_me = other.loc[[d for d in month_ends if d in other.index]]
+            other_me = store.get(other_name)
+            if other_me is None:
+                continue
             _consider(other_name, other_me, twin=False)
         # same-batch siblings accepted earlier this round: raw full matrices,
         # reduced to month-end rows before comparison

@@ -28,6 +28,12 @@ class CBFactorSettings(BasePropSetting):
     monthend_cache_path: str = "git_ignore_folder/factor_monthend_cache.pkl"
     cbdaily_cache_path: str = "git_ignore_folder/cb_daily_cache.parquet"
     exposure_cache_path: str = "git_ignore_folder/exposure_monthend_cache.pkl"
+    # shared cross-worker cache root (2026-09-12): per-factor month-end slices,
+    # precomputed forward returns and the cb_daily panel all live here as small
+    # parquets written atomically (no locks), so four workers reuse one copy and
+    # per-process memory stays bounded (supersedes the three pickles above for
+    # month-end/exposure/cb-daily purposes; those paths remain for rollback).
+    shared_cache_root: str = "/app/myAKShare/data_storage/cache/rdagent_cb"
 
     # tier1 residual IC exposure set (2026-09-06: 3 -> 10 factors). These are
     # the ten style exposures that killed every strong-looking candidate in
