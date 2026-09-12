@@ -69,9 +69,34 @@ class MonthEndSliceStore:
         self.dir.mkdir(parents=True, exist_ok=True)
         self._lru: OrderedDict[str, pd.DataFrame] = OrderedDict()
         self._lru_size = lru_size
+        # Directory index: one scandir pass instead of one glob per factor name
+        # (the shared mount is FUSE-backed; per-name globs over ~730 entries
+        # would cost hundreds of directory scans per redundancy check).
+        self._index: dict[str, Path] | None = None
+
+    def _refresh_index(self) -> dict[str, Path]:
+        best: dict[str, tuple[int, Path]] = {}
+        for entry in os.scandir(self.dir):
+            if not entry.name.endswith(".parquet") or entry.name.startswith(".tmp_"):
+                continue
+            stem = entry.name[: -len(".parquet")]
+            if "__m" not in stem:
+                continue
+            name, _, mtime_s = stem.rpartition("__m")
+            if not name or not mtime_s.isdigit():
+                continue
+            mtime = int(mtime_s)
+            cur = best.get(name)
+            if cur is None or mtime > cur[0]:
+                best[name] = (mtime, self.dir / entry.name)
+        self._index = {name: p for name, (_, p) in best.items()}
+        return self._index
 
     def _candidates(self, name: str) -> list[Path]:
-        return sorted(self.dir.glob(f"{name}__m*.parquet"))
+        if self._index is None:
+            self._refresh_index()
+        p = self._index.get(name)  # type: ignore[union-attr]
+        return [p] if p is not None else []
 
     def get(self, name: str) -> pd.DataFrame | None:
         if name in self._lru:
@@ -99,6 +124,8 @@ class MonthEndSliceStore:
                     old.unlink()
                 except OSError:
                     pass
+        if self._index is not None:
+            self._index[name] = final
         self._lru[name] = df
         if len(self._lru) > self._lru_size:
             self._lru.popitem(last=False)
