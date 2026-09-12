@@ -38,7 +38,9 @@ class CBFactorScenario(Scenario):
         self._diversity_rules = deepcopy(T(".prompts:cb_factor_diversity_rules").r())
         self._report_context = self._load_report_context()
         self._semantic_map_cache: str | None = None
+        self._semantic_map_sig: tuple | None = None
         self._performance_digest_cache: str | None = None
+        self._performance_digest_sig: tuple | None = None
         self._data_profile_cache: str | None = None
 
     @property
@@ -134,10 +136,13 @@ class CBFactorScenario(Scenario):
 
         Upgrades dedup from name-level ("momentum_20d exists") to idea-level
         ("cross-sectional momentum is already captured") by mining the
-        docstrings of the myAKShare factor builders. Cached per inventory.
+        docstrings of the myAKShare factor builders. Cached per INVENTORY
+        SIGNATURE (batch-3: the loop process lives for 20 rounds and the
+        warehouse keeps growing - a stale map made fresh landings invisible
+        to the next proposal). Trial-output candidates (use_trial_output)
+        are listed separately and marked pending-host-validation: a runnable
+        implementation is NOT evidence of incremental value.
         """
-        if self._semantic_map_cache is not None:
-            return self._semantic_map_cache
         import hashlib
         import re
 
@@ -146,9 +151,24 @@ class CBFactorScenario(Scenario):
         warehouse = Path(CB_FACTOR_SETTING.factor_warehouse_path)
         builders_dir = Path(CB_FACTOR_SETTING.myakshare_path) / "data_layer/warehouse/factors"
         try:
-            names = sorted(f.stem for f in warehouse.glob("*.parquet"))
+            files = sorted(warehouse.glob("*.parquet"))
         except OSError:
-            names = []
+            files = []
+        names = sorted(f.stem for f in files)
+        wh_sig = (len(files), max((f.stat().st_mtime_ns for f in files), default=0))
+
+        trial_names: list[str] = []
+        if getattr(CB_FACTOR_SETTING, "use_trial_output", False):
+            try:
+                tfiles = sorted(Path(CB_FACTOR_SETTING.trial_output_root).glob("*.parquet"))
+            except OSError:
+                tfiles = []
+            trial_names = sorted(f.stem for f in tfiles)
+        trial_sig = (len(trial_names), len(str(trial_names)))
+
+        sig = (wh_sig, trial_sig)
+        if self._semantic_map_cache is not None and self._semantic_map_sig == sig:
+            return self._semantic_map_cache
 
         # economic-logic descriptions from builder docstrings (best effort)
         desc: dict[str, str] = {}
@@ -199,24 +219,44 @@ class CBFactorScenario(Scenario):
             lines.append(f"\n## Other ({len(ungrouped)})")
             for n in ungrouped[:60]:
                 lines.append(f"- {n}" + (f" -- {desc[n]}" if n in desc else ""))
+        if trial_names:
+            lines.append(
+                f"\n## Trial candidates ({len(trial_names)}) - PASSED the mining screen but "
+                "NOT host-validated; runnable implementations, not proven increments:"
+            )
+            for n in trial_names[:60]:
+                lines.append(f"- {n} [candidate, pending host validation]")
 
         self._semantic_map_cache = "\n".join(lines)
-        logger.info(f"Semantic factor map built: {len(names)} factors, {len(desc)} with descriptions")
+        self._semantic_map_sig = sig
+        logger.info(
+            f"Semantic factor map built: {len(names)} factors (+{len(trial_names)} trial), "
+            f"{len(desc)} with descriptions"
+        )
         return self._semantic_map_cache
 
     @property
     def performance_digest(self) -> str:
-        """Historical IC digest: what already works, what is dead, where the gaps are."""
-        if self._performance_digest_cache is not None:
-            return self._performance_digest_cache
+        """Historical IC digest: what already works, what is dead, where the gaps are.
+
+        Cached by the IC-summary csv signature (batch-3: a process-lifetime
+        cache served a stale digest after the csv was refreshed)."""
         from rdagent.scenarios.cb_factor.conf import CB_FACTOR_SETTING
 
         csv_path = (
             Path(CB_FACTOR_SETTING.myakshare_path)
             / "data_storage/output/reports/factor_evaluation/factor_ic_summary.csv"
         )
+        try:
+            st = csv_path.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = None
+        if self._performance_digest_cache is not None and self._performance_digest_sig == sig:
+            return self._performance_digest_cache
         if not csv_path.is_file():
             self._performance_digest_cache = "(No historical IC summary available.)"
+            self._performance_digest_sig = sig
             return self._performance_digest_cache
 
         import pandas as pd
@@ -225,6 +265,7 @@ class CBFactorScenario(Scenario):
             df = pd.read_csv(csv_path)
         except Exception:  # noqa: BLE001
             self._performance_digest_cache = "(Historical IC summary unreadable.)"
+            self._performance_digest_sig = sig
             return self._performance_digest_cache
         df = df.dropna(subset=["IC_mean", "ICIR"])
         df["abs_ic"] = df["IC_mean"].abs()
@@ -248,6 +289,7 @@ class CBFactorScenario(Scenario):
             "an existing weak signal on regime/state variables."
         )
         self._performance_digest_cache = "\n".join(lines)
+        self._performance_digest_sig = sig
         return self._performance_digest_cache
 
     @property

@@ -108,6 +108,23 @@ class CBFactorSettings(BasePropSetting):
     truncated at this date; values on earlier dates must be unchanged."""
     prefix_check_compare_days: int = 60
 
+    # --- 2026-09-12 batch-3 (prompt & feedback loop); master switch
+    # prompt_v2 default OFF, live workers keep the legacy prompts.
+    prompt_v2: bool = False
+    """Input budgets (tokens), trace trimming, one-factor-per-round,
+    code-side replace-best decision, parse-retry-with-error and prompt
+    observability (prompt_metrics.jsonl under the shared cache root)."""
+    hypothesis_input_tokens: int = 12000
+    spec_input_tokens: int = 16000
+    feedback_input_tokens: int = 8000
+    trace_full_rounds: int = 2
+    """Keep the last N rounds of full hypothesis+feedback; older rounds are
+    condensed to one line each (family-summary lite)."""
+    trace_condensed_rounds: int = 18
+    max_factors_per_round: int = 0
+    """0 = legacy (model-provided factor list); 1 = strictly one factor per
+    round (rollout value)."""
+
     # tier1 residual IC exposure set (2026-09-06: 3 -> 10 factors). These are
     # the ten style exposures that killed every strong-looking candidate in
     # the five-batch independent validation (the redemption-uncertainty axis

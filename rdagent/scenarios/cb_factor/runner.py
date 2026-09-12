@@ -1555,6 +1555,17 @@ class CBFactorExperiment2Feedback(Experiment2Feedback):
         )
 
         sys_prompt = T(".prompts:factor_feedback_generation.system").r()
+        from rdagent.scenarios.cb_factor.conf import CB_FACTOR_SETTING as _s
+
+        if getattr(_s, "prompt_v2", False):
+            from rdagent.scenarios.cb_factor._prompt_budget import PromptBudget
+
+            budget = PromptBudget("feedback", _s.feedback_input_tokens - 1500)  # system reserve
+            combined = budget.assemble(
+                required=[("task_details", str(task_details)), ("hypothesis", str(hypothesis))],
+                optional=[("combined_result", combined)],
+            )
+            budget.record(_s)
         usr_prompt = T(".prompts:factor_feedback_generation.user").r(
             hypothesis_text=str(hypothesis),
             task_details=str(task_details),
@@ -1567,11 +1578,52 @@ class CBFactorExperiment2Feedback(Experiment2Feedback):
         )
         from rdagent.utils import convert2bool
 
-        r = json.loads(response)
+        try:
+            r = json.loads(response)
+        except json.JSONDecodeError as e:
+            # one corrective retry with the specific parse error; a malformed
+            # reply must not silently drop this round's feedback
+            logger.warning(f"feedback JSON parse failed ({e}); one corrective retry")
+            retry = APIBackend().build_messages_and_create_chat_completion(
+                user_prompt=usr_prompt
+                + f"\n\nYour previous reply was NOT valid JSON ({e}). Respond again with "
+                "EXACTLY the JSON keys specified, no markdown fences, no commentary.",
+                system_prompt=sys_prompt,
+                json_mode=True,
+            )
+            r = json.loads(retry)
+
+        # batch-3: replace-best is decided by CODE from the evaluation table,
+        # not trusted from the model: only a non-redundant factor with
+        # tier1_retention >= 0.3 qualifies (matches the veto semantics).
+        def _qualified(df: pd.DataFrame | None) -> list[str]:
+            if not isinstance(df, pd.DataFrame) or df.empty:
+                return []
+            out = []
+            for _, row in df.iterrows():
+                if row.get("accepted") is not True:
+                    continue
+                ret = row.get("tier1_retention")
+                if ret is not None and pd.notna(ret) and float(ret) >= 0.3:
+                    out.append(str(row.get("factor")))
+            return out
+
+        qualified = _qualified(current)
+        model_decision = convert2bool(r.get("Replace Best Result", "no"))
+        decision = bool(qualified)
+        if model_decision != decision:
+            r["Observations"] = (
+                str(r.get("Observations", ""))
+                + f"\n[System override: 'Replace Best Result' set to {'yes' if decision else 'no'} "
+                f"by code - qualifying factors: {qualified or 'none'} "
+                "(non-redundant AND tier1_retention >= 0.3).]"
+            )
+            logger.info(f"replace-best decision override: model={model_decision} -> code={decision} ({qualified})")
+
         return HypothesisFeedback(
             observations=r.get("Observations", ""),
             hypothesis_evaluation=r.get("Feedback for Hypothesis", ""),
             new_hypothesis=r.get("New Hypothesis", ""),
             reason=r.get("Reasoning", ""),
-            decision=convert2bool(r.get("Replace Best Result", "no")),
+            decision=decision,
         )
