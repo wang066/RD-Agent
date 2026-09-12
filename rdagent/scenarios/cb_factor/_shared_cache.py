@@ -275,12 +275,14 @@ def forward_returns_path(root: str, holding: int, start: str, end: str) -> Path:
     return d / f"h{holding}_{start}_{end}.parquet"
 
 
-def compute_forward_returns_vectorized(cb_daily: pd.DataFrame, holding_days: int = 20) -> pd.DataFrame:
+def compute_forward_returns_vectorized(cb_daily: pd.DataFrame, holding_days: int = 20, tail_fill: str = "last") -> pd.DataFrame:
     """Vectorized drop-in for ``ic_analyzer.compute_forward_returns``.
 
-    Same semantics (delisted/ended series fall back to the last available
-    close), same row order, but O(width) memory instead of a list-of-dicts
-    intermediate that was ~5-10x the final frame on the ~685k-row panel.
+    Same semantics (tail_fill 'last' = legacy final-close fallback, 'nan' =
+    incomplete holding periods un-evaluable; batch-2), same row order, but
+    O(width) memory instead of a list-of-dicts intermediate that was ~5-10x
+    the final frame on the ~685k-row panel. Kept in sync with myAKShare's
+    ic_analyzer by shared_cache_parity_check / forward_returns_v3_parity_check.
     """
     df = cb_daily[["trade_date", "ts_code", "close"]].copy()
     df["close"] = pd.to_numeric(df["close"], errors="coerce")
@@ -289,8 +291,11 @@ def compute_forward_returns_vectorized(cb_daily: pd.DataFrame, holding_days: int
     df = df.sort_values(["ts_code", "trade_date"])
     g = df.groupby("ts_code", sort=False)["close"]
     future = g.shift(-holding_days)
-    last = g.transform("last")
-    fwd = (future.fillna(last) / df["close"] - 1.0) * 100.0
+    if tail_fill == "nan":
+        fwd = (future / df["close"] - 1.0) * 100.0
+    else:
+        last = g.transform("last")
+        fwd = (future.fillna(last) / df["close"] - 1.0) * 100.0
     return pd.DataFrame(
         {
             "trade_date": df["trade_date"].to_numpy(),

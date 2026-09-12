@@ -70,6 +70,44 @@ class CBFactorSettings(BasePropSetting):
     before tightening."""
     eval_rss_poll_s: float = 2.0
 
+    # --- 2026-09-12 batch-2 (evaluation correctness & candidate layering).
+    # Master switch eval_v2 defaults OFF; the four live workers keep the
+    # legacy close-to-close/accepted semantics until rollout (runbook 7).
+    eval_v2: bool = False
+    """Master switch: next-open candidate metrics, status machine
+    (EXECUTION_FAILED/DATA_INVALID/DIAGNOSTIC_ONLY/CANDIDATE_REVIEW),
+    deterministic output-contract validation, future-data checks, the
+    candidate initial screen, and semantics-versioned caches."""
+    forward_tail_fill: str = "last"
+    """h20 tail semantics: 'last' = legacy fill with the final close (frozen
+    for batch6-9 verdict comparability); 'nan' = incomplete holding periods
+    are un-evaluable (candidate口径). 'nan' selects a separately-versioned
+    forward-return cache so the two semantics never share a file."""
+    use_trial_output: bool = False
+    """Route accepted factors to trial_output_root; the warehouse becomes a
+    curated, host-validated set the mining loop never writes directly."""
+    trial_output_root: str = "/app/myAKShare/data_storage/warehouse/factors_convertible_bond_trial"
+    dedup_min_eff_months: int = 0
+    """Minimum months that must actually contribute to the dedup mean |corr|
+    (0 = legacy: any non-empty corr list can decide). 12 at rollout."""
+    accept_guard: bool = False
+    """Cross-worker acceptance lock + incremental re-check against factors
+    landed since this evaluation started, immediately before landing (twin
+    co-acceptance across workers)."""
+    accept_guard_wait_s: float = 600.0
+    screen_min_months: int = 24
+    """Candidate initial screen (mining-side only; the host validation-side
+    survive gate stays 0.5): >=24 valid month-ends, median month-end width
+    >=50 bonds, all ten exposures present, raw & tier1 residual IC same sign,
+    tier1_retention >= 0.3, direction pre-declared and matching the
+    next-open residual IC sign."""
+    screen_min_bonds: int = 50
+    screen_min_retention: float = 0.3
+    prefix_check_cutoff: int = 20240630
+    """Future-data prefix recompute: rerun the factor code on the snapshot
+    truncated at this date; values on earlier dates must be unchanged."""
+    prefix_check_compare_days: int = 60
+
     # tier1 residual IC exposure set (2026-09-06: 3 -> 10 factors). These are
     # the ten style exposures that killed every strong-looking candidate in
     # the five-batch independent validation (the redemption-uncertainty axis

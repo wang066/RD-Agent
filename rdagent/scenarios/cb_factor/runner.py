@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import sys
 import time
+from contextlib import contextmanager
 from io import StringIO
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,10 @@ from rdagent.core.proposal import Experiment2Feedback, HypothesisFeedback, Trace
 from rdagent.log import rdagent_logger as logger
 from rdagent.oai.llm_utils import APIBackend
 from rdagent.scenarios.cb_factor import _heavy_slots as _hs
+from rdagent.scenarios.cb_factor._output_contract import (
+    static_future_scan,
+    validate_factor_frame,
+)
 from rdagent.scenarios.cb_factor._shared_cache import (
     CACHE_ALGO_VERSION,
     MonthEndSliceStore,
@@ -48,7 +53,12 @@ class CBFactorRunner:
         self.setting = CB_FACTOR_SETTING
         self.data_cache_path = Path(self.setting.data_snapshot_path)
         self.factor_dir = Path(self.setting.factor_warehouse_path)
-        self.output_dir = Path(self.setting.factor_output_path or self.setting.factor_warehouse_path)
+        if getattr(self.setting, "use_trial_output", False):
+            # batch-2: the mining loop never writes the curated warehouse;
+            # accepted factors land in the trial root for host-side review.
+            self.output_dir = Path(self.setting.trial_output_root)
+        else:
+            self.output_dir = Path(self.setting.factor_output_path or self.setting.factor_warehouse_path)
         self.factor_dir.mkdir(parents=True, exist_ok=True)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         # P5 gate caches (2026-09-11): worker-local engine registry and the
@@ -349,6 +359,7 @@ print("OK", len(out))
         vals: pd.DataFrame,
         extra_refs: dict[str, pd.DataFrame] | None = None,
         code: str | None = None,
+        expected_direction: int | None = None,
     ) -> dict:
         """Evaluate on a scratch copy, then land or quarantine the factor.
 
@@ -363,8 +374,42 @@ print("OK", len(out))
         2026-09-06 P2: tier1 3->10 exposures + within-batch twin guard;
         2026-09-11 P5: pseudo-wide-section gate before evaluation, plus
         dead-axis IC-rhythm and construction-diversity gates that need the
-        generated factor.py via `code`).
+        generated factor.py via `code`. 2026-09-12 batch-2 (eval_v2): the
+        three-column output contract is validated deterministically BEFORE
+        evaluation (DATA_INVALID on breach), a static future-data scan runs
+        on `code`, the h20 tail semantics follow forward_tail_fill, a
+        next-open residual-IC口径 is computed for the candidate gate, and
+        passing factors leave as status=CANDIDATE_REVIEW only after the
+        candidate initial screen (mining-side; NOT a research verdict).
         """
+        _v2 = bool(getattr(self.setting, "eval_v2", False))
+        if _v2:
+            ok, reason = validate_factor_frame(
+                vals,
+                start_date=int(self.setting.start_date),
+                end_date=int(self.setting.end_date),
+            )
+            if not ok:
+                rejected_dir = Path(self.setting.rejected_output_path)
+                rejected_dir.mkdir(parents=True, exist_ok=True)
+                out_path = rejected_dir / f"{factor_name}.parquet"
+                try:
+                    vals.to_parquet(out_path)
+                except Exception:  # noqa: BLE001 - quarantine is best-effort
+                    out_path = None
+                return {
+                    "factor": factor_name,
+                    "status": "DATA_INVALID",
+                    "rejected": f"DATA_INVALID: {reason}; quarantined without evaluation",
+                    "accepted": False,
+                    "output_path": str(out_path) if out_path else None,
+                }
+        eval_started_ts = time.time()
+        static_findings = static_future_scan(code) if (_v2 and code) else []
+        if static_findings:
+            logger.warning(
+                f"Future-data static scan findings for {factor_name}: {static_findings}"
+            )
         matrix = vals.pivot(index="trade_date", columns="ts_code", values="factor_value")
         matrix = matrix.sort_index()
 
@@ -399,6 +444,8 @@ print("OK", len(out))
                 "accepted": False,
                 "output_path": str(out_path),
             }
+            if _v2:
+                metrics["status"] = "DIAGNOSTIC_ONLY"
             ec.append_event(self._engine_event_log_path(), {
                 "ts": time.time(), "event": "pseudo_wide", "factor": factor_name,
                 **{k: v for k, v in pseudo_wide.items() if k != "flag"},
@@ -415,6 +462,13 @@ print("OK", len(out))
 
         _strict = bool(getattr(self.setting, "cache_strict", False))
         _algo_v = int(getattr(self.setting, "cache_algo_version", CACHE_ALGO_VERSION))
+        _eval_v2 = bool(getattr(self.setting, "eval_v2", False))
+        _tail = str(getattr(self.setting, "forward_tail_fill", "last") or "last")
+        # forward-return semantics versioning: tail fill (last/nan) and the
+        # next-open口径 each get a distinct version slot so two semantics
+        # never share one cache file (batch-2).
+        _fwd_ver = _algo_v * 10 + (0 if _tail == "last" else 1)
+        _fwd_no_ver = _algo_v * 10 + 2
         if _strict:
             # version the single-file caches by their raw-source fingerprint
             # (cb_daily dir: count / max mtime_ns / total bytes) so a source
@@ -437,7 +491,13 @@ print("OK", len(out))
                 self.setting.shared_cache_root,
                 "forward_returns",
                 f"h{self.setting.holding_days}_{self.setting.start_date}_{self.setting.end_date}",
-                (_fp[0], _fp[1], _algo_v),
+                (_fp[0], _fp[1], _fwd_ver),
+            )
+            _fwd_no_cached = versioned_cache_path(
+                self.setting.shared_cache_root,
+                "forward_returns",
+                f"h{self.setting.holding_days}_no_{self.setting.start_date}_{self.setting.end_date}",
+                (_fp[0], _fp[1], _fwd_no_ver),
             )
         else:
             _cbd_cached = cbdaily_cache_path(
@@ -448,6 +508,16 @@ print("OK", len(out))
                 self.setting.holding_days,
                 self.setting.start_date,
                 self.setting.end_date,
+            )
+            if _tail == "nan":
+                _fwd_cached = _fwd_cached.with_name(_fwd_cached.stem + "__tail_nan.parquet")
+            _fwd_no_cached = forward_returns_path(
+                self.setting.shared_cache_root,
+                self.setting.holding_days,
+                self.setting.start_date,
+                self.setting.end_date,
+            ).with_name(
+                f"h{self.setting.holding_days}_no_{self.setting.start_date}_{self.setting.end_date}__v{_fwd_no_ver}.parquet"
             )
         _shared_root = Path(self.setting.shared_cache_root).resolve()
         eval_script = f"""
@@ -486,13 +556,41 @@ _fwd_cache = r"{_fwd_cached}"
 if os.path.exists(_fwd_cache):
     fwd = pd.read_parquet(_fwd_cache)
 else:
-    fwd = compute_forward_returns_vectorized(cb_daily, holding)
+    fwd = compute_forward_returns_vectorized(cb_daily, holding, tail_fill="{_tail}")
     _tmp = _fwd_cache + ".tmp{{}}".format(os.getpid())
     fwd.to_parquet(_tmp)
     os.replace(_tmp, _fwd_cache)
 month_ends = get_month_end_dates(cb_daily)
 ic_series = compute_ic_series(matrix, fwd, month_ends, holding)
 summary = analyze_ic(ic_series, name)
+
+# next-open execution口径 (batch-2): signal at T close -> T+1 available open
+# entry -> open exit after the holding period. Missing execution price
+# (open NaN/0) or an incomplete holding period is NaN = un-evaluable, never
+# fabricated from close. Cached under its own semantics version.
+_v2 = {int(_eval_v2)}
+fwd_no = None
+no_summary = {{"no_n_months": 0}}
+no_ic_series = []
+if _v2:
+    try:
+        from ic_analyzer import compute_forward_returns_next_open
+        _fwd_no_cache = r"{_fwd_no_cached}"
+        if os.path.exists(_fwd_no_cache):
+            fwd_no = pd.read_parquet(_fwd_no_cache)
+        else:
+            fwd_no = compute_forward_returns_next_open(cb_daily, holding)
+            _tmp = _fwd_no_cache + ".tmp{{}}".format(os.getpid())
+            fwd_no.to_parquet(_tmp)
+            os.replace(_tmp, _fwd_no_cache)
+        _no_col = "fwd_no_ret_{{}}d".format(holding)
+        no_ic_series = compute_ic_series(matrix, fwd_no, month_ends, holding, ret_col=_no_col)
+        _ns = analyze_ic(no_ic_series, name)
+        no_summary = {{"no_IC_mean": _ns.get("IC_mean"), "no_IC_std": _ns.get("IC_std"),
+                      "no_ICIR": _ns.get("ICIR"), "no_IC_win_rate": _ns.get("IC_win_rate"),
+                      "no_n_months": _ns.get("n_months") or 0}}
+    except ImportError:
+        no_summary = {{"no_n_months": 0, "no_note": "ic_analyzer lacks compute_forward_returns_next_open"}}
 
 # tier1 residual IC: orthogonalize month-end factor ranks against TEN known
 # CB style exposures loaded from the warehouse factor parquets (2026-09-06:
@@ -601,8 +699,56 @@ if tier1_ics:
     )
 elif _exposures:
     tier1_fields["tier1_exposures"] = "(no month met the >=50 bond floor)"
+
+# tier1 residual IC on the next-open execution口径 (batch-2): the candidate
+# gate reads THIS series, not the close-to-close one above. Same ten
+# exposures, same >=50 bond floor; months without a valid next-open return
+# for enough bonds simply drop out (un-evaluable, not zero).
+tier1_no_fields = {{}}
+if _v2 and fwd_no is not None:
+    _no_col = "fwd_no_ret_{{}}d".format(holding)
+    tier1_no_ics = []
+    for date in month_ends:
+        if date not in matrix.index:
+            continue
+        frow = matrix.loc[date].dropna()
+        dfx = pd.DataFrame({{"f": frow}})
+        used_cols = []
+        for c, emat in _exposures.items():
+            if date in emat.index:
+                dfx[c] = emat.loc[date]
+                used_cols.append(c)
+        if not used_cols:
+            continue
+        dfx = dfx.dropna()
+        fwd_row = fwd_no[fwd_no["trade_date"] == date][["ts_code", _no_col]].dropna(subset=[_no_col])
+        dfx = dfx.merge(fwd_row.set_index("ts_code"), left_index=True, right_index=True, how="inner")
+        if len(dfx) < 50:
+            continue
+        fr = dfx["f"].rank(pct=True).to_numpy()
+        X = np.column_stack(
+            [np.ones(len(dfx))] + [dfx[c].rank(pct=True).to_numpy() for c in used_cols]
+        )
+        beta, _, _, _ = np.linalg.lstsq(X, fr, rcond=None)
+        resid = fr - X.dot(beta)
+        ic, _ = spearmanr(resid, dfx[_no_col].to_numpy())
+        if pd.notna(ic):
+            tier1_no_ics.append(float(ic))
+    if tier1_no_ics:
+        arr = np.asarray(tier1_no_ics, dtype=float)
+        sd = float(arr.std(ddof=1)) if len(arr) > 1 else 0.0
+        tier1_no_fields["tier1_no_ic_mean"] = float(arr.mean())
+        tier1_no_fields["tier1_no_ic_t"] = float(arr.mean() / (sd / np.sqrt(len(arr)))) if sd > 0 else None
+        tier1_no_fields["tier1_no_icir"] = float(arr.mean() / sd) if sd > 0 else None
+        tier1_no_fields["tier1_no_n_months"] = int(len(arr))
+        no_mean = no_summary.get("no_IC_mean")
+        if no_mean is not None and pd.notna(no_mean) and abs(float(no_mean)) > 1e-9:
+            tier1_no_fields["tier1_no_retention"] = float(arr.mean() / float(no_mean))
+
 row = dict(summary)
 row.update(tier1_fields)
+row.update(no_summary)
+row.update(tier1_no_fields)
 # P5: ship the monthly IC series out of the eval subprocess (rounded floats;
 # NaN -> null) - the dead-axis rhythm check and the 2D engine-cap rule both
 # consume it.
@@ -610,6 +756,11 @@ row["ic_series"] = [
     [int(r["trade_date"]), None if pd.isna(r["IC"]) else round(float(r["IC"]), 6)]
     for _, r in ic_series.iterrows()
 ]
+if _v2 and isinstance(no_ic_series, pd.DataFrame) and len(no_ic_series):
+    row["no_ic_series"] = [
+        [int(r["trade_date"]), None if pd.isna(r["IC"]) else round(float(r["IC"]), 6)]
+        for _, r in no_ic_series.iterrows()
+    ]
 print(json.dumps(row, default=str))
 """
         res = self._run_heavy(
@@ -637,6 +788,10 @@ print(json.dumps(row, default=str))
         metrics = json.loads(res["stdout"].strip().splitlines()[-1])
         metrics.setdefault("factor", factor_name)
         ic_series = metrics.pop("ic_series", [])
+        metrics.pop("no_ic_series", None)  # host-side rhythm gates stay on the c2c series
+        metrics["expected_direction"] = expected_direction
+        if _v2 and static_findings:
+            metrics["future_static"] = static_findings
 
         # Value-level dedup against the reference set (warehouse + accepted
         # trial factors + same-batch siblings accepted earlier this round).
@@ -720,6 +875,55 @@ print(json.dumps(row, default=str))
         else:
             veto = None
 
+        # ---- batch-2 gates before landing (eval_v2) ------------------------
+        # 1. point-in-time verification by prefix recompute; static findings
+        #    alone are suspicion - a clean prefix recompute clears them, a
+        #    mismatch is DATA_INVALID, anything unverifiable is 待审.
+        if _v2 and veto is None:
+            if code:
+                pit_ok, pit_note = self._future_data_check(factor_name, code, vals)
+            else:
+                pit_ok, pit_note = False, "no factor code; cannot verify point-in-time"
+            metrics["pit_check"] = {"ok": pit_ok, "note": pit_note}
+            if not pit_ok:
+                if str(pit_note).startswith("mismatch"):
+                    veto = (
+                        f"DATA_INVALID: future-data prefix recompute {pit_note}; values "
+                        f"before {self.setting.prefix_check_cutoff} changed when the "
+                        "future was removed; quarantined."
+                    )
+                else:
+                    veto = (
+                        f"PIT_UNVERIFIED: {pit_note}; quarantined pending manual review "
+                        "(待审), not a research rejection."
+                    )
+        # 2. acceptance guard: another worker may have landed a twin while
+        #    this evaluation ran; re-check against files newer than our start.
+        if (
+            _v2
+            and veto is None
+            and getattr(self.setting, "accept_guard", False)
+        ):
+            late = self._redundancy_check(
+                factor_name, matrix, only_files_newer_than=eval_started_ts
+            )
+            if late.get("is_redundant"):
+                veto = (
+                    f"REDUNDANT (late twin) with '{late.get('closest_factor')}' "
+                    f"(mean|corr|={late.get('max_abs_corr')}); another worker landed it "
+                    "while this one evaluated; quarantined."
+                )
+        # 3. mining-side candidate initial screen (NOT a research verdict;
+        #    the host validation-side survive gate stays unchanged).
+        if _v2 and veto is None:
+            screen = self._candidate_screen(metrics, matrix)
+            metrics["screen"] = screen
+            if not screen["pass"]:
+                veto = (
+                    "SCREEN_FAIL (mining-side initial screen; diagnostic, not a "
+                    f"research verdict): {screen['failed']}"
+                )
+
         if veto:
             rejected_dir = Path(self.setting.rejected_output_path)
             rejected_dir.mkdir(parents=True, exist_ok=True)
@@ -728,7 +932,11 @@ print(json.dumps(row, default=str))
             metrics["rejected"] = veto
         else:
             out_path = self.output_dir / f"{factor_name}.parquet"
-            matrix.to_parquet(out_path)
+            if _v2 and getattr(self.setting, "accept_guard", False):
+                with self._accept_lock():
+                    matrix.to_parquet(out_path)
+            else:
+                matrix.to_parquet(out_path)
             metrics["rejected"] = None
             # the rhythm cap needs every accepted factor's IC series, even
             # when the source code was unavailable for fingerprinting
@@ -741,6 +949,16 @@ print(json.dumps(row, default=str))
             )
         metrics["output_path"] = str(out_path)
         metrics["accepted"] = veto is None
+        if _v2:
+            # status machine: legacy `accepted` stays for compatibility but is
+            # no longer a research-pass marker; CANDIDATE_REVIEW factors await
+            # host-side validation before any promotion.
+            if metrics["rejected"] is None:
+                metrics["status"] = "CANDIDATE_REVIEW"
+            elif str(metrics["rejected"]).startswith("DATA_INVALID"):
+                metrics["status"] = "DATA_INVALID"
+            else:
+                metrics["status"] = "DIAGNOSTIC_ONLY"
         ec.append_event(self._engine_event_log_path(), {
             "ts": time.time(),
             "event": "accepted" if veto is None else str(veto).split(":")[0],
@@ -829,11 +1047,225 @@ print(json.dumps(row, default=str))
             handle.peak_rss_bytes = result["peak_rss_bytes"]
             return result
 
+    # -------------------------------------------------- batch-2 gate helpers
+    @staticmethod
+    def _month_end_dates_of(matrix: pd.DataFrame) -> list[int]:
+        dates = pd.Series(matrix.index.values)
+        month_ends = set(dates.groupby(dates // 100).max().tolist())
+        return [d for d in matrix.index if d in month_ends]
+
+    def _candidate_screen(self, metrics: dict, matrix: pd.DataFrame) -> dict:
+        """Mining-side candidate initial screen (batch-2).
+
+        Passing only routes the factor into the trial candidate queue for
+        host-side review; it is NOT a research verdict and the validation-
+        side survive gate (retention 0.5) is unchanged. Requirements:
+        >=screen_min_months valid month-ends (raw and tier1), median
+        month-end width >=screen_min_bonds, all ten exposures present, raw
+        and tier1 residual IC same sign, tier1_retention >= 0.3, direction
+        pre-declared in the spec, and the next-open residual IC matching the
+        declared direction.
+        """
+        import numpy as np
+
+        checks: dict[str, bool] = {}
+        reasons: list[str] = []
+
+        def _req(name: str, ok: bool, why: str) -> None:
+            checks[name] = bool(ok)
+            if not ok:
+                reasons.append(why)
+
+        _req(
+            "min_months",
+            (metrics.get("n_months") or 0) >= self.setting.screen_min_months,
+            f"n_months={metrics.get('n_months')}<{self.setting.screen_min_months}",
+        )
+        me_rows = matrix.loc[self._month_end_dates_of(matrix)]
+        width = me_rows.notna().sum(axis=1)
+        med = float(width.median()) if len(width) else 0.0
+        _req(
+            "min_bonds_median",
+            med >= self.setting.screen_min_bonds,
+            f"median month-end width={med:.0f}<{self.setting.screen_min_bonds}",
+        )
+        wanted = {x.strip() for x in str(self.setting.tier1_exposures).split(",") if x.strip()}
+        seen = {x.strip() for x in str(metrics.get("tier1_exposures") or "").split(",") if x.strip()}
+        _req(
+            "exposures_complete",
+            wanted <= seen,
+            f"tier1 exposures incomplete, missing {sorted(wanted - seen)}",
+        )
+        _req(
+            "tier1_months",
+            (metrics.get("tier1_n_months") or 0) >= self.setting.screen_min_months,
+            f"tier1_n_months={metrics.get('tier1_n_months')}<{self.setting.screen_min_months}",
+        )
+        ret = metrics.get("tier1_retention")
+        _req(
+            "retention",
+            ret is not None and pd.notna(ret) and float(ret) >= self.setting.screen_min_retention,
+            f"tier1_retention={ret}<{self.setting.screen_min_retention}",
+        )
+        raw, resid = metrics.get("IC_mean"), metrics.get("tier1_ic_mean")
+        _req(
+            "raw_resid_same_sign",
+            raw is not None
+            and resid is not None
+            and pd.notna(raw)
+            and pd.notna(resid)
+            and abs(float(resid)) > 0
+            and np.sign(float(raw)) == np.sign(float(resid)),
+            f"raw IC_mean={raw} vs tier1 residual={resid} sign mismatch/zero",
+        )
+        direction = metrics.get("expected_direction")
+        _req(
+            "direction_declared",
+            direction in (1, -1),
+            "expected_direction not pre-declared (+1/-1) in the factor spec",
+        )
+        no_resid = metrics.get("tier1_no_ic_mean")
+        if direction in (1, -1):
+            _req(
+                "direction_match",
+                no_resid is not None
+                and pd.notna(no_resid)
+                and abs(float(no_resid)) > 0
+                and (1 if float(no_resid) > 0 else -1) == direction,
+                f"next-open residual IC {no_resid} contradicts declared direction {direction:+d}",
+            )
+        return {"pass": not reasons, "failed": "; ".join(reasons), "checks": checks,
+                "median_width": round(med, 1)}
+
+    def _run_code_on_snapshot(
+        self, code: str, factor_name: str, snapshot: Path, tag: str
+    ) -> pd.DataFrame | None:
+        """Execute generated factor code against a specific snapshot parquet
+        (prefix-recompute helper). RLIMIT-wrapped and heavy-slot admitted."""
+        ws = Path(self.setting.workspace_root).resolve() / f"_prefix_{tag}_{factor_name}"
+        ws.mkdir(parents=True, exist_ok=True)
+        factor_path = ws / "factor.py"
+        factor_path.write_text(code, encoding="utf-8")
+        out_parquet = ws / "factor_values.parquet"
+        runner_script = f"""
+import sys
+import pandas as pd
+from importlib import util as iu
+spec = iu.spec_from_file_location("factor_mod", r"{factor_path}")
+mod = iu.module_from_spec(spec)
+spec.loader.exec_module(mod)
+df = pd.read_parquet(r"{snapshot}")
+out = mod.calculate(df)
+assert set(["trade_date", "ts_code", "factor_value"]).issubset(out.columns)
+out.to_parquet(r"{out_parquet}")
+print("OK", len(out))
+"""
+        res = self._run_heavy(
+            [sys.executable, str(_RLIMIT_EXEC_PY), "-c", runner_script],
+            kind="prefix",
+            label=factor_name,
+            cwd=ws,
+            timeout=self.setting.execution_timeout,
+        )
+        if res["returncode"] != 0 or not out_parquet.exists():
+            return None
+        return pd.read_parquet(out_parquet)
+
+    def _future_data_check(
+        self, factor_name: str, code: str, vals: pd.DataFrame
+    ) -> tuple[bool, str]:
+        """Point-in-time verification by prefix recompute (batch-2).
+
+        Rerun the factor code on the snapshot truncated at
+        prefix_check_cutoff; the values on earlier dates must be unchanged
+        when the future is removed. Returns (ok, note): note 'clean' when
+        identical, 'mismatch...' when values moved (future leakage), and
+        'unverified...' on engineering failure - never silently passed.
+        """
+        import numpy as np
+
+        cutoff = int(self.setting.prefix_check_cutoff)
+        try:
+            snap = Path(self.setting.local_snapshot_path).resolve()
+            if not snap.exists():
+                snap = self.data_cache_path
+            if not snap.exists():
+                return False, "unverified: no data snapshot available"
+            prefix_dir = Path(self.setting.shared_cache_root) / "snapshot_prefix"
+            prefix_dir.mkdir(parents=True, exist_ok=True)
+            prefix_snap = prefix_dir / f"cb_{self.setting.start_date}_{cutoff}.parquet"
+            if not prefix_snap.exists():
+                # predicate pushdown: only the pre-cutoff rows are ever
+                # materialized (a full snapshot read in a dev/smoke container
+                # once pushed the whole WSL2 VM into OOM - 2026-09-12)
+                head = pd.read_parquet(snap, filters=[("trade_date", "<=", cutoff)])
+                if head.empty:
+                    return False, "unverified: empty prefix snapshot"
+                from rdagent.scenarios.cb_factor._shared_cache import atomic_write_parquet
+
+                atomic_write_parquet(head, prefix_snap)
+        except Exception as e:  # noqa: BLE001 - verification infra failure
+            return False, f"unverified: prefix snapshot build failed ({type(e).__name__}: {e})"
+
+        try:
+            prefix_vals = self._run_code_on_snapshot(code, factor_name, prefix_snap, str(cutoff))
+        except RuntimeError as e:
+            return False, f"unverified: prefix rerun failed ({e})"
+        if prefix_vals is None or prefix_vals.empty:
+            return False, "unverified: prefix rerun produced no output"
+
+        # compare on the last trading dates before the cutoff
+        dates = sorted(d for d in vals["trade_date"].unique() if d <= cutoff)
+        if not dates:
+            return False, "unverified: no overlapping dates before cutoff"
+        check_dates = set(dates[-20:])
+        a = vals[vals["trade_date"].isin(check_dates)][["trade_date", "ts_code", "factor_value"]]
+        b = prefix_vals[prefix_vals["trade_date"].isin(check_dates)][
+            ["trade_date", "ts_code", "factor_value"]
+        ]
+        m = a.merge(b, on=["trade_date", "ts_code"], suffixes=("_full", "_prefix"))
+        m = m.dropna(subset=["factor_value_full", "factor_value_prefix"])
+        if len(m) < 100:
+            return False, f"unverified: only {len(m)} comparable rows before cutoff"
+        diff = (m["factor_value_full"].astype(float) - m["factor_value_prefix"].astype(float)).abs()
+        scale = m["factor_value_full"].astype(float).std() or 1.0
+        worst = float(diff.max())
+        if worst > 1e-8 * max(1.0, float(scale)):
+            return False, (
+                f"mismatch: {int((diff > 1e-8 * max(1.0, float(scale))).sum())}/{len(m)} rows "
+                f"changed when truncating at {cutoff} (max|delta|={worst:.3e})"
+            )
+        return True, "clean"
+
+    @contextmanager
+    def _accept_lock(self):
+        """Cross-worker acceptance lock (batch-2): one landing at a time
+        machine-wide, so the incremental re-check and the parquet write are
+        atomic against twin co-acceptance by another worker."""
+        lease = _hs.HeavySlotLease(
+            self.setting.shared_cache_root,
+            slots=1,
+            ttl_s=self.setting.heavy_slot_ttl_s,
+            heartbeat_s=self.setting.heavy_slot_heartbeat_s,
+            poll_s=self.setting.heavy_slot_poll_s,
+            prefix="accept",
+        )
+        if not lease.acquire(float(getattr(self.setting, "accept_guard_wait_s", 600.0))):
+            raise RuntimeError(
+                "ACCEPT_LOCK: acceptance lock not free in time (engineering limit, "
+                "not a factor verdict)"
+            )
+        try:
+            yield
+        finally:
+            lease.release()
+
     def _redundancy_check(
         self,
         factor_name: str,
         new_matrix: pd.DataFrame,
         extra_refs: dict[str, pd.DataFrame] | None = None,
+        only_files_newer_than: float | None = None,
     ) -> dict:
         """Compare a new factor against all reference factors.
 
@@ -873,6 +1305,11 @@ print(json.dumps(row, default=str))
         refs: dict[str, Path] = {}
         for d in self._reference_dirs():
             for path in d.glob("*.parquet"):
+                if (
+                    only_files_newer_than is not None
+                    and path.stat().st_mtime <= only_files_newer_than
+                ):
+                    continue  # acceptance-guard incremental recheck: new landings only
                 refs.setdefault(path.stem, path)
         names_now = sorted(refs)
 
@@ -961,6 +1398,9 @@ print(json.dumps(row, default=str))
                 )
             if not corrs:
                 return
+            min_eff = int(getattr(self.setting, "dedup_min_eff_months", 0) or 0)
+            if min_eff and len(corrs) < min_eff:
+                return  # batch-2: too few months actually contribute to the mean
             mean_abs = float(np.mean(np.abs(corrs)))
             if mean_abs > best["max_abs_corr"]:
                 best.update(
@@ -1009,15 +1449,24 @@ print(json.dumps(row, default=str))
         """Execute all sub-tasks; attach results as exp.result (DataFrame)."""
         rows = []
         batch_accepted: dict[str, pd.DataFrame] = {}
+        _v2 = bool(getattr(self.setting, "eval_v2", False))
         for task, ws in zip(exp.sub_tasks, exp.sub_workspace_list):
             code = ws.file_dict.get("factor.py") if ws and getattr(ws, "file_dict", None) else None
             feedback, vals = self._execute_factor(task, workspace=ws, code=code)
             if vals is None or vals.empty:
-                rows.append({"factor": task.factor_name, "error": feedback})
+                rows.append({
+                    "factor": task.factor_name,
+                    "error": feedback,
+                    **({"status": "EXECUTION_FAILED"} if _v2 else {}),
+                })
                 continue
             try:
                 metrics = self._evaluate_factor(
-                    task.factor_name, vals, extra_refs=batch_accepted, code=code
+                    task.factor_name,
+                    vals,
+                    extra_refs=batch_accepted,
+                    code=code,
+                    expected_direction=getattr(task, "expected_direction", None),
                 )
                 metrics["error"] = None
                 rows.append(metrics)
@@ -1027,7 +1476,11 @@ print(json.dumps(row, default=str))
                         index="trade_date", columns="ts_code", values="factor_value"
                     ).sort_index()
             except Exception as e:  # noqa: BLE001
-                rows.append({"factor": task.factor_name, "error": str(e)[:500]})
+                rows.append({
+                    "factor": task.factor_name,
+                    "error": str(e)[:500],
+                    **({"status": "EXECUTION_FAILED"} if _v2 else {}),
+                })
         exp.result = pd.DataFrame(rows)
         logger.log_object(exp.result, tag="cb factor eval result")
         return exp

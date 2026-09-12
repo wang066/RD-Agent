@@ -260,6 +260,7 @@ factor_experiment_output_format: |-
     "<factor_name>": {
       "description": "what it measures and why it should predict returns",
       "formulation": "precise mathematical definition using the data fields",
+      "expected_direction": "+1 or -1: predicted sign of the month-end residual RankIC under the next-open execution口径 (+1 = higher factor value -> higher forward return). REQUIRED - the candidate gate checks the declared direction against the realized next-open residual IC, and an undeclared direction cannot become a candidate.",
       "variables": {
         "field_name": "description of the field or intermediate variable"
       }
@@ -284,6 +285,15 @@ factor_feedback_generation:
       window/gate/formula, or just flipping the sign) will be rejected again.
     - tier1_retention < 0.3 (or tier1_absorbed=True) means the raw signal is absorbed
       by the ten known style exposures: do NOT count it as an improvement.
+    - status=CANDIDATE_REVIEW only means the factor passed the mining-side initial
+      screen (>=24 months, >=50-bond median month-end width, ten exposures,
+      retention >=0.3, declared direction matching the next-open residual IC). It is
+      NOT a research verdict and NOT production acceptance - host-side validation
+      still decides.
+    - rejected="SCREEN_FAIL ...", "DATA_INVALID ..." or "PIT_UNVERIFIED ..." are
+      engineering/data outcomes rather than evidence against the economics:
+      DATA_INVALID (future leakage or malformed output) kills the implementation;
+      PIT_UNVERIFIED means manual review is pending.
     - If a "VETOED / ABSORBED this round" block is present, you MUST restate every
       vetoed axis by name in "Observations" and your "New Hypothesis" must be on a
       genuinely different economic driver.

@@ -9,6 +9,24 @@ from rdagent.scenarios.cb_factor.experiment import CBFactorExperiment
 from rdagent.utils.agent.tpl import T
 
 
+def _normalize_direction(raw: object) -> int | None:
+    """+1/-1 from free-form model output ("+1", "-1", "positive", "负", ...).
+
+    Only unambiguous markers map; anything vague returns None (undeclared),
+    which the candidate screen reports as direction_declared=False.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return 1 if float(raw) > 0 else (-1 if float(raw) < 0 else None)
+    s = str(raw).strip().lower()
+    if s in ("+1", "1", "+", "positive", "正", "正方向", "正向"):
+        return 1
+    if s in ("-1", "-", "negative", "负", "负方向", "负向"):
+        return -1
+    return None
+
+
 class CBFactorHypothesisGen(FactorHypothesisGen):
     def prepare_context(self, trace: Trace) -> tuple[dict, bool]:
         hypothesis_and_feedback = (
@@ -29,11 +47,14 @@ class CBFactorHypothesisGen(FactorHypothesisGen):
             "hypothesis_and_feedback": hypothesis_and_feedback,
             "last_hypothesis_and_feedback": last_hypothesis_and_feedback,
             "RAG": (
-                "Try the simplest and most robust factors first (ratios, momentum, "
-                "dispersion measures) before complex constructions."
+                "Prefer simple, robust constructions - but screen every idea against the "
+                "dead-axis list first; a simple re-parameterization of a dead axis "
+                "(momentum/dispersion reskins included) is still dead. Declare the "
+                "expected direction of the month-end residual IC explicitly."
                 if len(trace.hist) < 10
-                else "Now try factors with higher expected IC: nonlinear interactions, "
-                "volatility-adjusted momentum, term-structure or flow-based signals."
+                else "Now try factors with higher expected IC on genuinely different "
+                "economic axes (nonlinear interactions, term-structure, flow-based); "
+                "re-rolls of accepted/dead rhythms are quarantined by the engine cap."
             ),
             "hypothesis_output_format": T("scenarios.cb_factor.prompts:factor_hypothesis_output_format").r(),
             "hypothesis_specification": T("scenarios.cb_factor.prompts:factor_hypothesis_specification").r(),
@@ -135,14 +156,18 @@ class CBFactorHypothesis2Experiment(FactorHypothesis2Experiment):
                 variables = {str(v): "" for v in variables}
             if not clean_name or not description:
                 continue
-            tasks.append(
-                FactorTask(
-                    factor_name=clean_name,
-                    factor_description=description,
-                    factor_formulation=formulation,
-                    variables=variables,
-                )
+            task = FactorTask(
+                factor_name=clean_name,
+                factor_description=description,
+                factor_formulation=formulation,
+                variables=variables,
             )
+            # batch-2 direction pre-registration: the candidate screen requires
+            # the declared sign to match the next-open residual IC, so the
+            # model must commit before seeing any evaluation numbers.
+            raw_dir = spec.get("expected_direction", spec.get("direction"))
+            task.expected_direction = _normalize_direction(raw_dir)
+            tasks.append(task)
         # Name-level dedup: drop factors whose name already exists in the
         # warehouse, the accepted trial output, or the rejected quarantine
         # (2026-09-05: quarantined names are blocked so the loop cannot
