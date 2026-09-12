@@ -8,7 +8,6 @@ data snapshot, saves the factor matrix in the myAKShare warehouse format
 from __future__ import annotations
 
 import json
-import subprocess
 import sys
 import time
 from io import StringIO
@@ -21,10 +20,14 @@ from rdagent.core.experiment import Experiment
 from rdagent.core.proposal import Experiment2Feedback, HypothesisFeedback, Trace
 from rdagent.log import rdagent_logger as logger
 from rdagent.oai.llm_utils import APIBackend
+from rdagent.scenarios.cb_factor import _heavy_slots as _hs
 from rdagent.scenarios.cb_factor._shared_cache import (
+    CACHE_ALGO_VERSION,
     MonthEndSliceStore,
     cbdaily_cache_path,
     forward_returns_path,
+    source_dir_fingerprint,
+    versioned_cache_path,
 )
 from rdagent.utils.agent.tpl import T
 
@@ -54,6 +57,37 @@ class CBFactorRunner:
         self._dead_axis_refs_cache = None
 
     # ---------------------------------------------------------------- data
+    def _snapshot_meta_path(self, snap: Path) -> Path:
+        return snap.with_name(snap.stem + ".meta.json")
+
+    def _snapshot_fingerprint(self) -> dict:
+        """Proxy identity of the snapshot inputs: the cb_daily source dir
+        (file count / max mtime_ns / total bytes). Full fingerprinting of
+        every joined source (stock daily, fina, cb_basic) is out of scope for
+        batch-1; a cb_daily refresh is the dominant real invalidation."""
+        fp = source_dir_fingerprint(
+            Path(self.setting.myakshare_path)
+            / "data_storage"
+            / "sources"
+            / "tushare"
+            / "bond"
+            / "daily"
+        )
+        return {
+            "start_date": self.setting.start_date,
+            "end_date": self.setting.end_date,
+            "cb_daily_fp": list(fp),
+        }
+
+    def _snapshot_meta_ok(self, snap: Path) -> bool:
+        if not bool(getattr(self.setting, "cache_strict", False)):
+            return True  # legacy: existence check only (unchanged behavior)
+        try:
+            meta = json.loads(self._snapshot_meta_path(snap).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return meta == self._snapshot_fingerprint()
+
     def _ensure_data_snapshot(self) -> Path:
         """Build (once) a compact parquet snapshot of the factor base frame.
 
@@ -61,6 +95,10 @@ class CBFactorRunner:
         generated factor code only needs pandas to read one file. A copy is kept
         on the fast local volume: the myAKShare mount is a 9p bind mount whose
         per-read latency dominates every factor.py execution.
+
+        Strict mode (2026-09-12 batch-1): the input fingerprint is kept in a
+        sidecar meta json and validated on reuse, so refreshed sources force
+        one rebuild instead of serving a stale frame forever.
         """
         import shutil
 
@@ -69,20 +107,21 @@ class CBFactorRunner:
         # task workspace), so a relative value would silently point elsewhere.
         local_snap = Path(self.setting.local_snapshot_path).resolve()
         local_snap.parent.mkdir(parents=True, exist_ok=True)
-        if local_snap.exists():
+        if local_snap.exists() and self._snapshot_meta_ok(local_snap):
             return local_snap
 
         snap = self.data_cache_path
-        if not snap.exists():
+        if not (snap.exists() and self._snapshot_meta_ok(snap)):
             snap = self._build_snapshot()
-        logger.info("Copying snapshot to fast local volume (one-time)...")
+        logger.info("Copying snapshot to fast local volume...")
         shutil.copy(snap, local_snap)
+        self._snapshot_meta_path(local_snap).write_text(
+            json.dumps(self._snapshot_fingerprint()), encoding="utf-8"
+        )
         return local_snap
 
     def _build_snapshot(self) -> Path:
         snap = self.data_cache_path
-        if snap.exists():
-            return snap
         snap.parent.mkdir(parents=True, exist_ok=True)
         logger.info(f"Building CB data snapshot at {snap} (first run only)...")
         build_script = f"""
@@ -206,16 +245,29 @@ import pandas as pd
 df.to_parquet(r'{snap}')
 print(len(df))
 """
-        res = subprocess.run(
+        res = self._run_heavy(
             [sys.executable, "-c", build_script],
-            capture_output=True,
-            text=True,
-            timeout=self.setting.snapshot_build_timeout,
+            kind="snapshot",
+            label="cb_base_frame",
             cwd=self.setting.myakshare_path,
+            timeout=self.setting.snapshot_build_timeout,
         )
-        if res.returncode != 0:
-            raise RuntimeError(f"Snapshot build failed: {res.stderr[-2000:]}")
-        logger.info(f"Snapshot ready: {snap} ({res.stdout.strip()} rows)")
+        if res["reason"] == "timeout":
+            raise RuntimeError(
+                f"Snapshot build timed out after {self.setting.snapshot_build_timeout}s "
+                "(engineering limit, not a factor verdict)"
+            )
+        if res["reason"] == "rss_kill":
+            peak = (res["peak_rss_bytes"] or 0) / 1024**3
+            raise RuntimeError(
+                f"Snapshot build killed at peak RSS {peak:.2f}GB (engineering limit, not a factor verdict)"
+            )
+        if res["returncode"] != 0:
+            raise RuntimeError(f"Snapshot build failed: {res['stderr'][-2000:]}")
+        self._snapshot_meta_path(snap).write_text(
+            json.dumps(self._snapshot_fingerprint()), encoding="utf-8"
+        )
+        logger.info(f"Snapshot ready: {snap} ({res['stdout'].strip()} rows)")
         return snap
     # ------------------------------------------------------------ execution
     def _execute_factor(self, task: Any, workspace: Any = None, code: str | None = None) -> tuple[str, pd.DataFrame | None]:
@@ -265,17 +317,26 @@ out.to_parquet(r"{ws / 'factor_values.parquet'}")
 print("OK", len(out))
 """
         try:
-            res = subprocess.run(
+            res = self._run_heavy(
                 [sys.executable, str(_RLIMIT_EXEC_PY), "-c", runner_script],
-                capture_output=True,
-                text=True,
-                timeout=self.setting.execution_timeout,
+                kind="exec",
+                label=task.factor_name,
                 cwd=ws,
+                timeout=self.setting.execution_timeout,
             )
-        except subprocess.TimeoutExpired:
+        except RuntimeError as e:  # slot admission failure (engineering)
+            return f"Heavy-slot admission failed:\n{e}", None
+        if res["reason"] == "timeout":
             return f"Execution timed out after {self.setting.execution_timeout}s", None
-        if res.returncode != 0:
-            err = res.stderr or res.stdout
+        if res["reason"] == "rss_kill":
+            peak = (res["peak_rss_bytes"] or 0) / 1024**3
+            return (
+                f"Execution killed at peak RSS {peak:.2f}GB (engineering "
+                "memory limit, not a factor verdict)",
+                None,
+            )
+        if res["returncode"] != 0:
+            err = res["stderr"] or res["stdout"]
             err = err[-1500:] if len(err) > 1500 else err
             return f"Execution failed:\n{err}", None
         vals = pd.read_parquet(ws / "factor_values.parquet")
@@ -352,15 +413,42 @@ print("OK", len(out))
         scratch_parquet = scratch_dir / (factor_name + ".parquet")
         matrix.to_parquet(scratch_parquet)
 
-        _cbd_cached = cbdaily_cache_path(
-            self.setting.shared_cache_root, self.setting.start_date, self.setting.end_date
-        )
-        _fwd_cached = forward_returns_path(
-            self.setting.shared_cache_root,
-            self.setting.holding_days,
-            self.setting.start_date,
-            self.setting.end_date,
-        )
+        _strict = bool(getattr(self.setting, "cache_strict", False))
+        _algo_v = int(getattr(self.setting, "cache_algo_version", CACHE_ALGO_VERSION))
+        if _strict:
+            # version the single-file caches by their raw-source fingerprint
+            # (cb_daily dir: count / max mtime_ns / total bytes) so a source
+            # refresh never reuses a stale panel or stale forward returns
+            _fp = source_dir_fingerprint(
+                Path(self.setting.myakshare_path)
+                / "data_storage"
+                / "sources"
+                / "tushare"
+                / "bond"
+                / "daily"
+            )
+            _cbd_cached = versioned_cache_path(
+                self.setting.shared_cache_root,
+                "cb_daily",
+                f"cb_daily_{self.setting.start_date}_{self.setting.end_date}",
+                _fp,
+            )
+            _fwd_cached = versioned_cache_path(
+                self.setting.shared_cache_root,
+                "forward_returns",
+                f"h{self.setting.holding_days}_{self.setting.start_date}_{self.setting.end_date}",
+                (_fp[0], _fp[1], _algo_v),
+            )
+        else:
+            _cbd_cached = cbdaily_cache_path(
+                self.setting.shared_cache_root, self.setting.start_date, self.setting.end_date
+            )
+            _fwd_cached = forward_returns_path(
+                self.setting.shared_cache_root,
+                self.setting.holding_days,
+                self.setting.start_date,
+                self.setting.end_date,
+            )
         _shared_root = Path(self.setting.shared_cache_root).resolve()
         eval_script = f"""
 import sys, json, os
@@ -424,9 +512,24 @@ for _n in EXPO_NAMES:
     if not _os.path.exists(_p):
         continue
     _cands = sorted(_glob.glob(_os.path.join(_expo_root, "monthend", _n + "__m*.parquet")))
+    _use = None
     if _cands:
-        _exposures[_n] = pd.read_parquet(_cands[-1])
-        continue
+        if {int(_strict)}:
+            # strict key: the slice must match the CURRENT source stat
+            _st = _os.stat(_p)
+            _want = "__m{{}}_s{{}}_v{{}}.".format(_st.st_mtime_ns, _st.st_size, {_algo_v})
+            for _c in _cands:
+                if _want in _os.path.basename(_c):
+                    _use = _c
+                    break
+        else:
+            _use = _cands[-1]
+    if _use is not None:
+        try:
+            _exposures[_n] = pd.read_parquet(_use)
+            continue
+        except Exception:
+            pass  # corrupt slice: fall through and rebuild from the source
     _m = pd.read_parquet(_p)
     if "trade_date" in _m.columns:
         _m = _m.set_index("trade_date")
@@ -436,7 +539,12 @@ for _n in EXPO_NAMES:
     _me = set(_md.groupby(_md // 100).max().tolist())
     _slice = _m.loc[[d for d in _m.index if d in _me]].astype("float32")
     _exposures[_n] = _slice
-    _dst = _os.path.join(_expo_root, "monthend", _n + "__m{{}}.parquet".format(int(_os.path.getmtime(_p))))
+    if {int(_strict)}:
+        _st = _os.stat(_p)
+        _key = "__m{{}}_s{{}}_v{{}}".format(_st.st_mtime_ns, _st.st_size, {_algo_v})
+    else:
+        _key = "__m{{}}".format(int(_os.path.getmtime(_p)))
+    _dst = _os.path.join(_expo_root, "monthend", _n + _key + ".parquet")
     _os.makedirs(_os.path.dirname(_dst), exist_ok=True)
     _tmp = _dst + ".tmp{{}}".format(_os.getpid())
     _slice.to_parquet(_tmp)
@@ -504,16 +612,29 @@ row["ic_series"] = [
 ]
 print(json.dumps(row, default=str))
 """
-        res = subprocess.run(
+        res = self._run_heavy(
             [sys.executable, "-c", eval_script],
-            capture_output=True,
-            text=True,
-            timeout=self.setting.eval_timeout,
+            kind="eval",
+            label=factor_name,
             cwd=self.setting.myakshare_path,
+            timeout=self.setting.eval_timeout,
+            rss_limit_gb=float(getattr(self.setting, "eval_rss_limit_gb", 0.0) or 0.0),
         )
-        if res.returncode != 0:
-            raise RuntimeError(f"IC evaluation failed: {(res.stderr or res.stdout)[-1500:]}")
-        metrics = json.loads(res.stdout.strip().splitlines()[-1])
+        if res["reason"] == "timeout":
+            raise RuntimeError(
+                f"IC evaluation timed out after {self.setting.eval_timeout}s "
+                "(engineering limit, not a factor verdict)"
+            )
+        if res["reason"] == "rss_kill":
+            peak = (res["peak_rss_bytes"] or 0) / 1024**3
+            raise RuntimeError(
+                f"IC evaluation killed: peak RSS {peak:.2f}GB > "
+                f"{self.setting.eval_rss_limit_gb}GB (engineering memory limit, "
+                "not a factor verdict)"
+            )
+        if res["returncode"] != 0:
+            raise RuntimeError(f"IC evaluation failed: {(res['stderr'] or res['stdout'])[-1500:]}")
+        metrics = json.loads(res["stdout"].strip().splitlines()[-1])
         metrics.setdefault("factor", factor_name)
         ic_series = metrics.pop("ic_series", [])
 
@@ -675,6 +796,39 @@ print(json.dumps(row, default=str))
             )
         return self._dead_axis_refs_cache
 
+    # ------------------------------------------------------ heavy-task runner
+    def _run_heavy(
+        self,
+        args: list[str],
+        *,
+        kind: str,
+        label: str,
+        cwd: str | Path | None = None,
+        timeout: float | None = None,
+        rss_limit_gb: float = 0.0,
+    ) -> dict:
+        """Run one heavy subprocess (snapshot / factor execution / IC eval)
+        under the cross-worker slot lease with RSS instrumentation.
+
+        Batch-1 (2026-09-12): with ``heavy_slots=0`` (default) this is a
+        passthrough with the same captured output as ``subprocess.run``; with
+        slots enabled it bounds machine-wide heavy concurrency to the slot
+        count (worst-case VM budget, see conf.heavy_slots) and records
+        wait time / RSS peak / cgroup peak delta to heavy_metrics.jsonl.
+        The optional RSS kill line turns a balloon into an engineering error
+        instead of a cgroup OOM kill.
+        """
+        with _hs.heavy_task(self.setting, kind=kind, label=label) as handle:
+            result = _hs.run_with_watch(
+                args,
+                cwd=cwd,
+                timeout=timeout,
+                rss_limit_gb=rss_limit_gb,
+                poll_s=float(getattr(self.setting, "eval_rss_poll_s", 2.0)),
+            )
+            handle.peak_rss_bytes = result["peak_rss_bytes"]
+            return result
+
     def _redundancy_check(
         self,
         factor_name: str,
@@ -726,13 +880,24 @@ print(json.dumps(row, default=str))
         # built one factor at a time (bounded transient), hot slices are
         # served from a small in-process LRU, and only new warehouse files
         # ever trigger work. Replaces the whole-inventory pickle cache.
-        store = MonthEndSliceStore(self.setting.shared_cache_root)
-        built = store.prebuild(refs)
-        if built:
-            logger.info(
-                f"Month-end slice cache: built {built} new slice(s), "
-                f"{len(names_now)} reference factors total"
-            )
+        # batch-1: strict keys validate the embedded source fingerprint on
+        # every read; single-pass mode drops the prebuild-everything-then-
+        # rescan pass (with 731 slices vs a 256-entry LRU the prewarm
+        # double-read most of the warehouse from disk).
+        store = MonthEndSliceStore(
+            self.setting.shared_cache_root,
+            lru_bytes=float(getattr(self.setting, "cache_lru_bytes", 0.0) or 0.0),
+            strict=bool(getattr(self.setting, "cache_strict", False)),
+            algo_version=int(getattr(self.setting, "cache_algo_version", CACHE_ALGO_VERSION)),
+        )
+        single_pass = bool(getattr(self.setting, "dedup_single_pass", False))
+        if not single_pass:
+            built = store.prebuild(refs)
+            if built:
+                logger.info(
+                    f"Month-end slice cache: built {built} new slice(s), "
+                    f"{len(names_now)} reference factors total"
+                )
 
         new_matrix = _normalize(new_matrix)
         # month-end dates present in the new factor
@@ -810,10 +975,21 @@ print(json.dumps(row, default=str))
         for other_name in names_now:
             if other_name == factor_name:
                 continue
-            other_me = store.get(other_name)
+            if single_pass:
+                # ensure() validates the strict key against the current source
+                # and rebuilds stale slices inline: exactly one load per ref
+                # per check, no separate prewarm pass
+                other_me = store.ensure(other_name, refs[other_name])
+            else:
+                other_me = store.get(other_name)
             if other_me is None:
                 continue
             _consider(other_name, other_me, twin=False)
+        if single_pass and store.builds:
+            logger.info(
+                f"Month-end slice cache (single pass): built {store.builds} "
+                f"stale/missing slice(s), {len(names_now)} reference factors total"
+            )
         # same-batch siblings accepted earlier this round: raw full matrices,
         # reduced to month-end rows before comparison
         for other_name, other in (extra_refs or {}).items():

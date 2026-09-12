@@ -11,10 +11,20 @@ Design:
 - writes use write-temp + ``os.replace`` (atomic rename) — concurrent workers
   on the shared myAKShare bind mount need no locks; content is deterministic
   from the source parquet so a lost race merely recomputes the same slice;
-- filenames embed the source parquet mtime (``name__m<epoch>.parquet``) so a
-  rewritten warehouse file invalidates only its own slice;
-- an instance-level bounded LRU keeps hot slices in memory (default 256
-  entries ~= ~50 MB) instead of the whole warehouse.
+- filenames embed the cache key. Legacy key = source mtime seconds
+  (``name__m<epoch>.parquet``); strict key (2026-09-12 batch-1) = source
+  ``(mtime_ns, size)`` plus the algorithm version
+  (``name__m<ns>_s<size>_v<ver>.parquet``) and — unlike the legacy path, which
+  only embedded mtime at write time and never compared it — strict readers
+  VALIDATE the embedded key against the current source stat, so a rewritten
+  warehouse parquet or a semantics bump forces exactly its own rebuild;
+- an instance-level bounded LRU keeps hot slices in memory (legacy: 256
+  entries ~= ~50 MB; strict mode: an optional byte budget) instead of the
+  whole warehouse;
+- corrupt slice files are quarantined to ``monthend/.bad/`` with the reason
+  appended to ``cache_failures.jsonl`` instead of crashing the reader or being
+  silently treated as a passed dedup; slice build failures are recorded there
+  too (previously ``ensure()`` swallowed them and returned None quietly).
 
 The shared root defaults to the project tree
 (``data_storage/cache/rdagent_cb``) so slices survive container rebuilds and
@@ -24,7 +34,9 @@ directory itself: ``CBFactorRunner._reference_dirs`` globs ``*.parquet`` there.
 
 from __future__ import annotations
 
+import json
 import os
+import time
 from collections import OrderedDict
 from pathlib import Path
 
@@ -34,6 +46,9 @@ import pyarrow.parquet as pq
 _MONTHEND_DIR = "monthend"
 _FORWARD_DIR = "forward_returns"
 _CBDAILY_DIR = "cb_daily"
+_FAILURE_LOG = "cache_failures.jsonl"
+
+CACHE_ALGO_VERSION = 2
 
 
 def _month_end_set(dates: "pd.Series[int]") -> set[int]:
@@ -64,60 +79,150 @@ def build_monthend_slice(src_parquet: Path) -> pd.DataFrame:
 class MonthEndSliceStore:
     """Bounded-memory, lock-free store of per-factor month-end slices."""
 
-    def __init__(self, root: str, lru_size: int = 256) -> None:
+    def __init__(
+        self,
+        root: str,
+        lru_size: int = 256,
+        lru_bytes: float = 0.0,
+        strict: bool = False,
+        algo_version: int = CACHE_ALGO_VERSION,
+    ) -> None:
         self.dir = Path(root) / _MONTHEND_DIR
         self.dir.mkdir(parents=True, exist_ok=True)
         self._lru: OrderedDict[str, pd.DataFrame] = OrderedDict()
         self._lru_size = lru_size
+        self._lru_bytes_budget = float(lru_bytes) * 1024 * 1024
+        self._lru_bytes_used = 0
+        self._lru_bytes: dict[str, int] = {}
+        self._lru_keys: dict[str, tuple[int, int, int] | None] = {}
+        self.strict = bool(strict)
+        self.algo_version = int(algo_version)
+        self.builds = 0
+        """Slices built by this instance (observability for the dedup loop)."""
+        self.failure_log = Path(root) / _FAILURE_LOG
         # Directory index: one scandir pass instead of one glob per factor name
         # (the shared mount is FUSE-backed; per-name globs over ~730 entries
         # would cost hundreds of directory scans per redundancy check).
-        self._index: dict[str, Path] | None = None
+        # name -> {key-tuple: path}; legacy keys are (mtime_s, None, None).
+        self._index: dict[str, dict[tuple[int, int | None, int | None], Path]] | None = None
 
-    def _refresh_index(self) -> dict[str, Path]:
-        best: dict[str, tuple[int, Path]] = {}
+    # ------------------------------------------------------------ internals
+    def _record_failure(self, kind: str, name: str, detail: str) -> None:
+        try:
+            line = json.dumps(
+                {"ts": round(time.time(), 3), "kind": kind, "name": name, "error": detail[:500]},
+                ensure_ascii=False,
+            )
+            with self.failure_log.open("a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass  # the failure log must never break the mining loop
+
+    def _quarantine(self, path: Path, name: str, error: BaseException) -> None:
+        bad_dir = self.dir / ".bad"
+        bad_dir.mkdir(exist_ok=True)
+        dst = bad_dir / f"{path.name}.{int(time.time())}.{os.getpid()}"
+        try:
+            os.replace(path, dst)
+        except OSError:
+            dst = path
+        self._record_failure("slice_read", name, f"{type(error).__name__}: {error} -> {dst.name}")
+
+    def _refresh_index(self) -> dict[str, dict[tuple[int, int | None, int | None], Path]]:
+        index: dict[str, dict[tuple[int, int | None, int | None], Path]] = {}
         for entry in os.scandir(self.dir):
             if not entry.name.endswith(".parquet") or entry.name.startswith(".tmp_"):
                 continue
             stem = entry.name[: -len(".parquet")]
             if "__m" not in stem:
                 continue
-            name, _, mtime_s = stem.rpartition("__m")
-            if not name or not mtime_s.isdigit():
+            name, _, key_raw = stem.rpartition("__m")
+            if not name:
                 continue
-            mtime = int(mtime_s)
-            cur = best.get(name)
-            if cur is None or mtime > cur[0]:
-                best[name] = (mtime, self.dir / entry.name)
-        self._index = {name: p for name, (_, p) in best.items()}
-        return self._index
+            mtime_s: int
+            size: int | None = None
+            ver: int | None = None
+            parts = key_raw.split("_")
+            if not parts[0].isdigit():
+                continue
+            mtime_s = int(parts[0])
+            if len(parts) == 3 and parts[1].startswith("s") and parts[2].startswith("v"):
+                if parts[1][1:].isdigit() and parts[2][1:].isdigit():
+                    size = int(parts[1][1:])
+                    ver = int(parts[2][1:])
+            index.setdefault(name, {})[(mtime_s, size, ver)] = self.dir / entry.name
+        self._index = index
+        return index
 
     def _candidates(self, name: str) -> list[Path]:
+        """All cached files for ``name``, newest-key last (legacy selection)."""
         if self._index is None:
             self._refresh_index()
-        p = self._index.get(name)  # type: ignore[union-attr]
-        return [p] if p is not None else []
+        entries = self._index.get(name)  # type: ignore[union-attr]
+        if not entries:
+            return []
+        return [entries[k] for k in sorted(entries)]
 
-    def get(self, name: str) -> pd.DataFrame | None:
+    def _select(self, name: str, key: tuple[int, int, int] | None) -> Path | None:
+        """Pick the cached file for ``name``; strict mode requires an exact
+        key match, legacy mode takes the highest embedded mtime."""
+        if self._index is None:
+            self._refresh_index()
+        entries = self._index.get(name)  # type: ignore[union-attr]
+        if not entries:
+            return None
+        if self.strict:
+            return entries.get(key)
+        return entries[max(entries)]
+
+    def _lru_insert(self, name: str, df: pd.DataFrame) -> None:
         if name in self._lru:
+            self._lru_bytes_used -= self._lru_bytes.get(name, 0)
+            self._lru.move_to_end(name)
+        self._lru[name] = df
+        try:
+            nbytes = int(df.memory_usage(deep=True).sum())
+        except Exception:  # noqa: BLE001 - budgeting must never break serving
+            nbytes = 0
+        self._lru_bytes[name] = nbytes
+        self._lru_bytes_used += nbytes
+        if self._lru_bytes_budget > 0:
+            while self._lru_bytes_used > self._lru_bytes_budget and len(self._lru) > 1:
+                evicted, _df = self._lru.popitem(last=False)
+                self._lru_bytes_used -= self._lru_bytes.pop(evicted, 0)
+        elif len(self._lru) > self._lru_size:
+            evicted, _df = self._lru.popitem(last=False)
+            self._lru_bytes.pop(evicted, None)
+
+    # ----------------------------------------------------------------- api
+    def get(self, name: str, key: tuple[int, int, int] | None = None) -> pd.DataFrame | None:
+        if name in self._lru and (not self.strict or self._lru_keys.get(name) == key):
             self._lru.move_to_end(name)
             return self._lru[name]
-        cands = self._candidates(name)
-        if not cands:
+        path = self._select(name, key)
+        if path is None:
             return None
-        df = pd.read_parquet(cands[-1])
-        self._lru[name] = df
-        if len(self._lru) > self._lru_size:
-            self._lru.popitem(last=False)
+        try:
+            df = pd.read_parquet(path)
+        except Exception as e:  # noqa: BLE001 - corrupt slice: quarantine + miss
+            self._quarantine(path, name, e)
+            return None
+        self._lru_insert(name, df)
+        self._lru_keys[name] = key
         return df
 
-    def put(self, name: str, src_mtime: int, df: pd.DataFrame) -> None:
-        final = self.dir / f"{name}__m{int(src_mtime)}.parquet"
-        if final.exists():
-            return
-        tmp = self.dir / f".tmp_{name}__m{int(src_mtime)}.{os.getpid()}.parquet"
-        df.to_parquet(tmp)
-        os.replace(tmp, final)
+    def put(self, name: str, src_key: tuple[int, int, int], df: pd.DataFrame) -> None:
+        """Write a slice; ``src_key`` is ``(mtime_ns, size, version)`` in
+        strict mode or ``(mtime_seconds, 0, 0)`` in legacy mode."""
+        mtime_s, size, ver = src_key
+        if self.strict:
+            final = self.dir / f"{name}__m{int(mtime_s)}_s{int(size)}_v{int(ver)}.parquet"
+        else:
+            final = self.dir / f"{name}__m{int(mtime_s)}.parquet"
+        if not final.exists():
+            tmp = self.dir / f".tmp_{final.name}.{os.getpid()}.parquet"
+            df.to_parquet(tmp)
+            os.replace(tmp, final)
         for old in self._candidates(name):
             if old != final:
                 try:
@@ -125,29 +230,43 @@ class MonthEndSliceStore:
                 except OSError:
                     pass
         if self._index is not None:
-            self._index[name] = final
-        self._lru[name] = df
-        if len(self._lru) > self._lru_size:
-            self._lru.popitem(last=False)
+            self._index.setdefault(name, {})[(int(mtime_s), int(size) if self.strict else None, int(ver) if self.strict else None)] = final
+        self._lru_insert(name, df)
+        self._lru_keys[name] = (int(mtime_s), int(size), int(ver)) if self.strict else None
 
     def ensure(self, name: str, src_parquet: Path) -> pd.DataFrame | None:
-        df = self.get(name)
+        """Return the cached slice for ``name`` if valid, else rebuild it.
+
+        Strict mode validates the embedded key (mtime_ns, size, algo version)
+        against the current source stat, so a rewritten source forces exactly
+        one rebuild. Build failures are recorded to the failure log (never
+        silently treated as a passed dedup) and still return None, which the
+        dedup loop treats as "no slice available".
+        """
+        stat = src_parquet.stat()
+        if self.strict:
+            key = (stat.st_mtime_ns, stat.st_size, self.algo_version)
+        else:
+            key = (int(stat.st_mtime), 0, 0)
+        df = self.get(name, key=key if self.strict else None)
         if df is not None:
             return df
         try:
             df = build_monthend_slice(src_parquet)
-        except Exception:
+        except Exception as e:  # noqa: BLE001 - recorded, not swallowed
+            self._record_failure(
+                "slice_build", name, f"{type(e).__name__}: {e} (src={src_parquet})"
+            )
             return None
-        self.put(name, int(src_parquet.stat().st_mtime), df)
+        self.put(name, key, df)
+        self.builds += 1
         return df
 
     def prebuild(self, refs: dict[str, Path]) -> int:
         """Incrementally materialize missing slices; returns how many were built."""
-        built = 0
         for name, path in refs.items():
-            if self.get(name) is None and self.ensure(name, path) is not None:
-                built += 1
-        return built
+            self.ensure(name, path)
+        return self.builds
 
 
 def forward_returns_path(root: str, holding: int, start: str, end: str) -> Path:
@@ -192,3 +311,32 @@ def cbdaily_cache_path(root: str, start: str, end: str) -> Path:
     d = Path(root) / _CBDAILY_DIR
     d.mkdir(parents=True, exist_ok=True)
     return d / f"cb_daily_{start}_{end}.parquet"
+
+
+def source_dir_fingerprint(directory: Path, pattern: str = "*.parquet") -> tuple[int, int, int]:
+    """Cheap identity of a raw-source directory: (file count, max mtime_ns,
+    total bytes). Used to version the cb_daily / forward-return single-file
+    caches so a source refresh invalidates them without loading anything."""
+    n_files = 0
+    max_mtime = 0
+    total = 0
+    for entry in os.scandir(directory):
+        if not entry.name.endswith(pattern[1:]) or entry.name.startswith(".tmp_"):
+            continue
+        try:
+            st = entry.stat()
+        except OSError:
+            continue
+        n_files += 1
+        max_mtime = max(max_mtime, st.st_mtime_ns)
+        total += st.st_size
+    return (n_files, max_mtime, total)
+
+
+def versioned_cache_path(root: str, subdir: str, base_name: str, fingerprint: tuple[int, int, int]) -> Path:
+    """Path for a single-file shared cache whose inputs are summarized by
+    ``fingerprint`` (see source_dir_fingerprint); the fingerprint is embedded
+    in the filename so changed inputs never reuse a stale cache."""
+    d = Path(root) / subdir
+    d.mkdir(parents=True, exist_ok=True)
+    return d / f"{base_name}__f{fingerprint[0]}_{fingerprint[1]}_{fingerprint[2]}.parquet"

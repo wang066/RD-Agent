@@ -35,6 +35,41 @@ class CBFactorSettings(BasePropSetting):
     # month-end/exposure/cb-daily purposes; those paths remain for rollback).
     shared_cache_root: str = "/app/myAKShare/data_storage/cache/rdagent_cb"
 
+    # --- 2026-09-12 batch-1 (memory & cache scheduling); every knob below
+    # defaults to OFF so the four live workers keep byte-identical behavior
+    # until each flag is enabled per worker at rollout (runbook section 7).
+    cache_strict: bool = False
+    """Strict cache keys: slice filenames embed source (mtime_ns, size) plus
+    cache_algo_version and readers VALIDATE them against the current source
+    stat (legacy names only embedded mtime and were never compared, so a
+    rewritten warehouse parquet kept serving its stale slice forever)."""
+    cache_algo_version: int = 2
+    """Bump when slice/forward-return semantics change (batch-2 h20 fix will
+    bump this to force a one-time rebuild of every cached artifact)."""
+    cache_lru_bytes: float = 0.0
+    """MiB budget for the in-process slice LRU; 0 keeps the legacy 256-entry
+    count-based LRU."""
+    dedup_single_pass: bool = False
+    """Drop the prebuild-everything-then-rescan pass (with 731 slices vs a
+    256-entry LRU it double-read most of the warehouse); ensure() each ref
+    inline in the comparison loop instead. Results are bit-identical."""
+    heavy_slots: int = 0
+    """Cross-worker heavy-task leases (snapshot build / factor execution / IC
+    eval) as lock files under shared_cache_root/heavy_slots. 0 disables. 2 is
+    the operating point: worst case 2x(1.2 main + 3.0 exec) + 2x1.2 idle
+    ~= 10.8 GB < VM 15.6 GB, while single-container peaks stay 4.2 < 4.5 GB."""
+    heavy_slot_ttl_s: float = 120.0
+    heavy_slot_heartbeat_s: float = 20.0
+    heavy_slot_wait_timeout_s: float = 3600.0
+    heavy_slot_poll_s: float = 2.0
+    eval_rss_limit_gb: float = 0.0
+    """RSS kill line for the IC-eval subprocess (0 disables). Eval is trusted
+    code and deliberately has no RLIMIT_AS; this watchdog turns a balloon
+    into an engineering error instead of a cgroup OOM kill. Initial 2.5 GB =
+    observed +1.6 GB transient + headroom; recalibrate from heavy_metrics
+    before tightening."""
+    eval_rss_poll_s: float = 2.0
+
     # tier1 residual IC exposure set (2026-09-06: 3 -> 10 factors). These are
     # the ten style exposures that killed every strong-looking candidate in
     # the five-batch independent validation (the redemption-uncertainty axis

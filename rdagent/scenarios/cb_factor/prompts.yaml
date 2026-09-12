@@ -251,7 +251,8 @@ factor_hypothesis_output_format: |-
 factor_hypothesis_specification: |-
   Propose ONE hypothesis for the next factor experiment.
   - Base it on: prior feedback in the trace, CB market mechanics, and data availability.
-  - Start with simple, robust factors (ratios, momentum, dispersion) before complex ones.
+  - Prefer simple, robust constructions — but screen them against the dead-axis list first;
+    a simple re-parameterization of a dead axis (including momentum/dispersion reskins) is still dead.
   - A good hypothesis names the economic driver AND the measurable signal.
 
 factor_experiment_output_format: |-
