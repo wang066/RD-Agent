@@ -14,6 +14,27 @@ from rdagent.utils.workflow import wait_retry
 from rdagent.scenarios.cb_factor._prompt_budget import PromptBudget
 
 
+def _raise_outage_as_empty(e: RuntimeError, stage: str) -> None:
+    """Translate an exhausted-LLM-retries outage into FactorEmptyError.
+
+    2026-09-13 root cause of the silent loop deaths (loop_exits rc=1): the
+    AgentRouter deepseek channel intermittently fails long enough to exhaust
+    the backend's 10 retries; the RuntimeError then propagated out of gen()
+    and killed the WHOLE loop process (trace reset to Loop 0 + 300s cold
+    restart). FactorEmptyError is in CBFactorRDLoop.skip_loop_error, so the
+    framework degrades an upstream outage to a SKIPPED round (feedback step
+    -> next round) instead of a process death. Real code bugs still raise.
+    """
+    from rdagent.core.exception import FactorEmptyError
+
+    if "Failed to create chat completion" in str(e) or "missing 'final_decision'" in str(e):
+        raise FactorEmptyError(
+            f"LLM upstream unavailable at {stage} (retries exhausted); "
+            f"skipping this round: {e}"
+        ) from e
+    raise e
+
+
 def _normalize_direction(raw: object) -> int | None:
     """+1/-1 from free-form model output ("+1", "-1", "positive", "负", ...).
 
@@ -128,9 +149,12 @@ class CBFactorHypothesisGen(FactorHypothesisGen):
             system_prompt=system_prompt,
             setting=s,
         )
-        resp = APIBackend().build_messages_and_create_chat_completion(
-            user_prompt, system_prompt, json_mode=json_flag, json_target_type=dict[str, str]
-        )
+        try:
+            resp = APIBackend().build_messages_and_create_chat_completion(
+                user_prompt, system_prompt, json_mode=json_flag, json_target_type=dict[str, str]
+            )
+        except RuntimeError as e:
+            _raise_outage_as_empty(e, "hypothesis")
         try:
             return self.convert_response(resp)
         except (json.JSONDecodeError, ValueError) as e:
@@ -140,9 +164,12 @@ class CBFactorHypothesisGen(FactorHypothesisGen):
                 "EXACTLY the JSON keys specified, no markdown fences, no commentary."
             )
             budget.verify_final(retry_prompt, system_prompt, s, retry=1)
-            resp2 = APIBackend().build_messages_and_create_chat_completion(
-                retry_prompt, system_prompt, json_mode=True, json_target_type=dict[str, str]
-            )
+            try:
+                resp2 = APIBackend().build_messages_and_create_chat_completion(
+                    retry_prompt, system_prompt, json_mode=True, json_target_type=dict[str, str]
+                )
+            except RuntimeError as e:
+                _raise_outage_as_empty(e, "hypothesis-retry")
             return self.convert_response(resp2)
 
     def convert_response(self, response: str) -> Hypothesis:
@@ -201,12 +228,15 @@ class CBFactorHypothesis2Experiment(FactorHypothesis2Experiment):
                 target_list=context["target_list"],
                 RAG=context["RAG"],
             )
-        resp = APIBackend().build_messages_and_create_chat_completion(
-            user_prompt,
-            system_prompt,
-            json_mode=json_flag,
-            json_target_type=dict[str, dict[str, str | dict]],
-        )
+        try:
+            resp = APIBackend().build_messages_and_create_chat_completion(
+                user_prompt,
+                system_prompt,
+                json_mode=json_flag,
+                json_target_type=dict[str, dict[str, str | dict]],
+            )
+        except RuntimeError as e:
+            _raise_outage_as_empty(e, "spec")
         return self.convert_response(resp, hypothesis, trace)
 
     def prepare_context(self, hypothesis: Hypothesis, trace: Trace) -> tuple[dict, bool]:
