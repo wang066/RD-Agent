@@ -122,8 +122,14 @@ class CBFactorSettings(BasePropSetting):
     """Input budgets (tokens), trace trimming, one-factor-per-round,
     code-side replace-best decision, parse-retry-with-error and prompt
     observability (prompt_metrics.jsonl under the shared cache root)."""
-    hypothesis_input_tokens: int = 12000
-    spec_input_tokens: int = 16000
+    # 2026-09-13: raised 12000/16000 -> 24000/24000. The budget is a hard cap
+    # on the FINAL request (system + user, see _prompt_budget.final_render);
+    # the hypothesis/spec system prompts embed the full scenario description
+    # including the ~729-factor semantic map (~14.5k tokens at rollout), so
+    # the old 12k/16k caps were below the FIXED system size and every gen
+    # refused to send (caught live at the 2026-09-13 rollout).
+    hypothesis_input_tokens: int = 24000
+    spec_input_tokens: int = 24000
     feedback_input_tokens: int = 8000
     trace_full_rounds: int = 2
     """Keep the last N rounds of full hypothesis+feedback; older rounds are
