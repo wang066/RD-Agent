@@ -58,6 +58,11 @@ import numpy as np
 
 BAD = {"research_universe_clean", "research_universe_shadow_20260822_winner",
        "research_universe_shadow_20260822_winner_s28"}  # non-factor artifacts
+# (2026-09-13: these three, plus long-format rating/maturity.parquet, were
+# relocated OUT of the factor warehouse by the host — see myAKShare
+# data_storage/exploration/warehouse_relocated_non_factor_20260913/ and
+# warehouse/cb_misc_sources/. The exclusions above are kept for history and
+# are no-ops against the now-clean warehouse.)
 files = sorted(p for p in REAL_WH.glob("*.parquet"))
 usable = [p for p in files if p.stem not in BAD]
 rng = np.random.default_rng(20260912)

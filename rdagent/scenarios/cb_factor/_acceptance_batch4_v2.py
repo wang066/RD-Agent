@@ -56,6 +56,9 @@ from rdagent.scenarios.cb_factor.runner import CBFactorRunner
 
 BAD = {"research_universe_clean", "research_universe_shadow_20260822_winner",
        "research_universe_shadow_20260822_winner_s28"}
+# (2026-09-13: these three, plus long-format rating/maturity.parquet, were
+# relocated OUT of the factor warehouse by the host — the exclusions above
+# are kept for history and are no-ops against the now-clean warehouse.)
 usable = sorted(p for p in REAL_WH.glob("*.parquet") if p.stem not in BAD)
 rng = np.random.default_rng(20260912)
 step = max(1, len(usable) // 10)
