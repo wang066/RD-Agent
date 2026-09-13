@@ -33,6 +33,7 @@ class FactorTask(CoSTEERTask):
         variables: dict = {},
         resource: str = None,
         factor_implementation: bool = False,
+        expected_direction: int | None = None,
         **kwargs,
     ) -> None:
         self.factor_name = (
@@ -42,6 +43,10 @@ class FactorTask(CoSTEERTask):
         self.variables = variables
         self.factor_resources = resource
         self.factor_implementation = factor_implementation
+        # pre-declared IC sign (+1/-1) committed in the spec BEFORE any
+        # evaluation; None = undeclared. Surface in task information so the
+        # coder and the feedback loop can see the frozen commitment.
+        self.expected_direction = expected_direction
         super().__init__(name=factor_name, description=factor_description, *args, **kwargs)
 
     @property
@@ -49,17 +54,27 @@ class FactorTask(CoSTEERTask):
         """for compatibility"""
         return self.description
 
+    def _direction_line(self) -> str:
+        d = getattr(self, "expected_direction", None)
+        if d in (1, -1):
+            return f"expected_direction: {int(d):+d} (pre-declared sign of the residual IC; the factor must be built to match it)"
+        return ""
+
     def get_task_information(self):
-        return f"""factor_name: {self.factor_name}
+        info = f"""factor_name: {self.factor_name}
 factor_description: {self.factor_description}
 factor_formulation: {self.factor_formulation}
 variables: {str(self.variables)}"""
+        line = self._direction_line()
+        return info + f"\n{line}" if line else info
 
     def get_task_brief_information(self):
-        return f"""factor_name: {self.factor_name}
+        info = f"""factor_name: {self.factor_name}
 factor_description: {self.factor_description}
 factor_formulation: {self.factor_formulation}
 variables: {str(self.variables)}"""
+        line = self._direction_line()
+        return info + f"\n{line}" if line else info
 
     def get_task_information_and_implementation_result(self):
         return {

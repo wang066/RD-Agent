@@ -14,6 +14,9 @@ Coverage map (against the plan's regression checklist):
                                     batch2 container case 3 (screen branch)
 - all-NaN / constant / inf / duplicate keys / out-of-window dates /
   empty output ..................... batch2 host unit (8 rejection reasons)
+- inf/fractional trade_date, numeric ts_code, extra columns /
+  fingerprint collision / lease owner-token race / watchdog reap /
+  final-request prompt budget ...... review-fixes host unit (2026-09-13)
 - pseudo-wide sparse sections ...... batch2 container probe (P5 gate)
 - future leakage ................... batch2 host static scan + batch2
                                     container PIT (mismatch path observed)
@@ -23,8 +26,8 @@ Coverage map (against the plan's regression checklist):
 - cache source rewrite ............. batch1 host (strict invalidation)
 - concurrent landing ............... batch1 stress (6 processes)
 - lease stale recovery / heartbeat  batch1 host + stress
-- h20 old-vs-new semantics ......... myAKShare forward_returns_v3_parity_check
-- open==0 un-evaluable ............. myAKShare forward_returns_v3_parity_check
+- h20 old-vs-new semantics ......... myAKShare test_forward_returns_calendar
+- open==0 un-evaluable ............. myAKShare test_forward_returns_calendar
 """
 
 import subprocess
@@ -37,15 +40,27 @@ HOST_STEPS = [
     ("compile", [sys.executable, "-m", "py_compile"] + [
         str(HERE / f) for f in (
             "runner.py", "proposal.py", "scen.py", "conf.py",
+            "coder.py", "experiment.py", "loop.py", "seeded_loop.py",
+            "engine_check.py", "_smoke_test.py",
             "_shared_cache.py", "_heavy_slots.py", "_output_contract.py",
             "_prompt_budget.py",
+            "_acceptance_batch4.py", "_acceptance_batch4_v2.py",
+            "_smoke_test_review_fixes.py",
         )
     ]),
     ("batch1-unit", [sys.executable, str(HERE / "_smoke_test_batch1.py")]),
     ("batch2-unit", [sys.executable, str(HERE / "_smoke_test_batch2.py")]),
     ("batch3-unit", [sys.executable, str(HERE / "_smoke_test_batch3.py")]),
+    ("review-fixes-unit", [sys.executable, str(HERE / "_smoke_test_review_fixes.py")]),
     ("batch1-stress", [sys.executable, str(HERE / "_stress_test_batch1.py")]),
 ]
+
+# myAKShare owns ic_analyzer (forward-return semantics v4); run its pinned
+# fixture tests too when the sibling checkout is present
+_MYAK_IC_TEST = (
+    HERE.parents[2].parent / "myAKShare" / "research_layer/factor_evaluation"
+    / "test_forward_returns_calendar.py"
+)
 
 CONTAINER_STEPS = [
     ("batch1-container", HERE / "_smoke_test_batch1_container.py"),
@@ -86,6 +101,11 @@ def main() -> int:
     failures = 0
     for name, cmd in HOST_STEPS:
         failures += 0 if run_step(name, cmd) else 1
+
+    if _MYAK_IC_TEST.exists():
+        failures += 0 if run_step("ic-semantics-host", [sys.executable, str(_MYAK_IC_TEST)]) else 1
+    else:
+        print("\n(ic-semantics-host skipped: myAKShare sibling checkout not found)")
 
     if "--with-container" in sys.argv:
         docker_cmd = [

@@ -28,6 +28,7 @@ from rdagent.scenarios.cb_factor._output_contract import (
 )
 from rdagent.scenarios.cb_factor._shared_cache import (
     CACHE_ALGO_VERSION,
+    FORWARD_SEMANTICS_VERSION,
     MonthEndSliceStore,
     cbdaily_cache_path,
     forward_returns_path,
@@ -51,6 +52,26 @@ class CBFactorRunner:
         from rdagent.scenarios.cb_factor.conf import CB_FACTOR_SETTING
 
         self.setting = CB_FACTOR_SETTING
+        if bool(getattr(self.setting, "eval_v2", False)):
+            # 2026-09-13: code-level binding (previously only an ops-README
+            # invariant). eval_v2 stamps CANDIDATE_REVIEW status; those files
+            # must never land in the curated factor warehouse, where they
+            # would become dedup reference factors. Allowed: use_trial_output
+            # (trial root) or an explicitly overridden factor_output_path
+            # (sandbox/acceptance). Forbidden: the default no-override,
+            # no-trial-flag config whose effective output IS the warehouse.
+            _eff_out = Path(
+                getattr(self.setting, "factor_output_path", None)
+                or self.setting.factor_warehouse_path
+            ).resolve()
+            _wh = Path(self.setting.factor_warehouse_path).resolve()
+            if not bool(getattr(self.setting, "use_trial_output", False)) and _eff_out == _wh:
+                raise ValueError(
+                    "eval_v2=True would write CANDIDATE_REVIEW factors into the "
+                    f"curated factor warehouse ({_wh}). Set use_trial_output=1 "
+                    "(trial root) or point factor_output_path at a sandbox; or "
+                    "turn eval_v2 off."
+                )
         self.data_cache_path = Path(self.setting.data_snapshot_path)
         self.factor_dir = Path(self.setting.factor_warehouse_path)
         if getattr(self.setting, "use_trial_output", False):
@@ -71,10 +92,10 @@ class CBFactorRunner:
         return snap.with_name(snap.stem + ".meta.json")
 
     def _snapshot_fingerprint(self) -> dict:
-        """Proxy identity of the snapshot inputs: the cb_daily source dir
-        (file count / max mtime_ns / total bytes). Full fingerprinting of
-        every joined source (stock daily, fina, cb_basic) is out of scope for
-        batch-1; a cb_daily refresh is the dominant real invalidation."""
+        """Proxy identity of the snapshot inputs: a per-file hash of the
+        cb_daily source dir (see source_dir_fingerprint). Full fingerprinting
+        of every joined source (stock daily, fina, cb_basic) is out of scope;
+        a cb_daily refresh is the dominant real invalidation."""
         fp = source_dir_fingerprint(
             Path(self.setting.myakshare_path)
             / "data_storage"
@@ -86,7 +107,7 @@ class CBFactorRunner:
         return {
             "start_date": self.setting.start_date,
             "end_date": self.setting.end_date,
-            "cb_daily_fp": list(fp),
+            "cb_daily_fp": str(fp),
         }
 
     def _snapshot_meta_ok(self, snap: Path) -> bool:
@@ -502,13 +523,17 @@ print("OK", len(out))
         _tail = str(getattr(self.setting, "forward_tail_fill", "last") or "last")
         # forward-return semantics versioning: tail fill (last/nan) and the
         # next-open口径 each get a distinct version slot so two semantics
-        # never share one cache file (batch-2).
-        _fwd_ver = _algo_v * 10 + (0 if _tail == "last" else 1)
-        _fwd_no_ver = _algo_v * 10 + 2
+        # never share one cache file (batch-2). v4 (2026-09-13) = calendar-
+        # anchored targets; the bump retires every pre-v4 cache file.
+        _fwd_ver = (
+            _algo_v * 1000 + FORWARD_SEMANTICS_VERSION * 10 + (0 if _tail == "last" else 1)
+        )
+        _fwd_no_ver = _algo_v * 1000 + FORWARD_SEMANTICS_VERSION * 10 + 2
         if _strict:
             # version the single-file caches by their raw-source fingerprint
-            # (cb_daily dir: count / max mtime_ns / total bytes) so a source
-            # refresh never reuses a stale panel or stale forward returns
+            # (cb_daily dir: per-file hash) plus the semantics version so a
+            # source refresh never reuses a stale panel or stale forward
+            # returns
             _fp = source_dir_fingerprint(
                 Path(self.setting.myakshare_path)
                 / "data_storage"
@@ -527,13 +552,15 @@ print("OK", len(out))
                 self.setting.shared_cache_root,
                 "forward_returns",
                 f"h{self.setting.holding_days}_{self.setting.start_date}_{self.setting.end_date}",
-                (_fp[0], _fp[1], _fwd_ver),
+                _fp,
+                _fwd_ver,
             )
             _fwd_no_cached = versioned_cache_path(
                 self.setting.shared_cache_root,
                 "forward_returns",
                 f"h{self.setting.holding_days}_no_{self.setting.start_date}_{self.setting.end_date}",
-                (_fp[0], _fp[1], _fwd_no_ver),
+                _fp,
+                _fwd_no_ver,
             )
         else:
             _cbd_cached = cbdaily_cache_path(
@@ -546,7 +573,9 @@ print("OK", len(out))
                 self.setting.end_date,
             )
             if _tail == "nan":
-                _fwd_cached = _fwd_cached.with_name(_fwd_cached.stem + "__tail_nan.parquet")
+                _fwd_cached = _fwd_cached.with_name(
+                    _fwd_cached.stem + f"__tail_nan_v{_fwd_ver}.parquet"
+                )
             _fwd_no_cached = forward_returns_path(
                 self.setting.shared_cache_root,
                 self.setting.holding_days,
@@ -1104,9 +1133,10 @@ print(json.dumps(row, default=str))
         side survive gate (retention 0.5) is unchanged. Requirements:
         >=screen_min_months valid month-ends (raw and tier1), median
         month-end width >=screen_min_bonds, all ten exposures present, raw
-        and tier1 residual IC same sign, tier1_retention >= 0.3, direction
-        pre-declared in the spec, and the next-open residual IC matching the
-        declared direction.
+        and tier1 residual IC same sign, tier1_retention >= 0.3, >=
+        screen_min_no_months next-open months with tier1_no_retention >=
+        screen_min_no_retention (2026-09-13), direction pre-declared in the
+        spec, and the next-open residual IC matching the declared direction.
         """
         import numpy as np
 
@@ -1148,6 +1178,22 @@ print(json.dumps(row, default=str))
             "retention",
             ret is not None and pd.notna(ret) and float(ret) >= self.setting.screen_min_retention,
             f"tier1_retention={ret}<{self.setting.screen_min_retention}",
+        )
+        no_months = metrics.get("tier1_no_n_months")
+        _req(
+            "no_months",
+            no_months is not None and pd.notna(no_months)
+            and int(no_months) >= self.setting.screen_min_no_months,
+            f"tier1_no_n_months={no_months}<{self.setting.screen_min_no_months}"
+            " (next-open leg has too few evaluable months)",
+        )
+        no_ret = metrics.get("tier1_no_retention")
+        _req(
+            "no_retention",
+            no_ret is not None and pd.notna(no_ret)
+            and float(no_ret) >= self.setting.screen_min_no_retention,
+            f"tier1_no_retention={no_ret}<{self.setting.screen_min_no_retention}"
+            " (next-open retention below floor)",
         )
         raw, resid = metrics.get("IC_mean"), metrics.get("tier1_ic_mean")
         _req(
@@ -1257,10 +1303,13 @@ print("OK", len(out))
             return False, "unverified: prefix rerun produced no output"
 
         # compare on the last trading dates before the cutoff
+        # (prefix_check_compare_days, default 60 — was hardcoded 20 until
+        # 2026-09-13, so leaks earlier than the final month slipped through)
         dates = sorted(d for d in vals["trade_date"].unique() if d <= cutoff)
         if not dates:
             return False, "unverified: no overlapping dates before cutoff"
-        check_dates = set(dates[-20:])
+        compare_days = int(getattr(self.setting, "prefix_check_compare_days", 60) or 60)
+        check_dates = set(dates[-compare_days:])
         a = vals[vals["trade_date"].isin(check_dates)][["trade_date", "ts_code", "factor_value"]]
         b = prefix_vals[prefix_vals["trade_date"].isin(check_dates)][
             ["trade_date", "ts_code", "factor_value"]
@@ -1460,8 +1509,15 @@ print("OK", len(out))
             if single_pass:
                 # ensure() validates the strict key against the current source
                 # and rebuilds stale slices inline: exactly one load per ref
-                # per check, no separate prewarm pass
+                # per check, no separate prewarm pass. A cold strict cache
+                # rebuilds every slice here, so release arrow's cached
+                # allocations periodically (2026-09-12: a bulk build otherwise
+                # grows past a 2.5 GB cgroup).
                 other_me = store.ensure(other_name, refs[other_name])
+                if store.builds and store.builds % 50 == 0:
+                    from rdagent.scenarios.cb_factor._shared_cache import release_arrow_memory
+
+                    release_arrow_memory()
             else:
                 other_me = store.get(other_name)
             if other_me is None:
@@ -1599,20 +1655,32 @@ class CBFactorExperiment2Feedback(Experiment2Feedback):
         sys_prompt = T(".prompts:factor_feedback_generation.system").r()
         from rdagent.scenarios.cb_factor.conf import CB_FACTOR_SETTING as _s
 
+        _fb_budget = None
+        _fb_tail = T(".prompts:factor_feedback_generation.tail").r()
         if getattr(_s, "prompt_v2", False):
+            # v2 (2026-09-13): the budget caps the FINAL request — the blob is
+            # rendered exactly once through user_v2 (hypothesis/task_details
+            # live INSIDE the blob), the system prompt is measured, and the
+            # recorded tokens_in is the true request size
             from rdagent.scenarios.cb_factor._prompt_budget import PromptBudget
 
-            budget = PromptBudget("feedback", _s.feedback_input_tokens - 1500)  # system reserve
-            combined = budget.assemble(
+            _fb_budget = PromptBudget("feedback", _s.feedback_input_tokens)
+            usr_prompt = _fb_budget.final_render(
                 required=[("task_details", str(task_details)), ("hypothesis", str(hypothesis))],
                 optional=[("combined_result", combined)],
+                render=lambda blob: T(".prompts:factor_feedback_generation.user_v2").r(
+                    assembled=blob, tail=_fb_tail
+                ),
+                system_prompt=sys_prompt,
+                setting=_s,
             )
-            budget.record(_s)
-        usr_prompt = T(".prompts:factor_feedback_generation.user").r(
-            hypothesis_text=str(hypothesis),
-            task_details=str(task_details),
-            combined_result=combined,
-        )
+        else:
+            usr_prompt = T(".prompts:factor_feedback_generation.user").r(
+                hypothesis_text=str(hypothesis),
+                task_details=str(task_details),
+                combined_result=combined,
+                tail=_fb_tail,
+            )
         response = APIBackend().build_messages_and_create_chat_completion(
             user_prompt=usr_prompt,
             system_prompt=sys_prompt,
@@ -1626,28 +1694,68 @@ class CBFactorExperiment2Feedback(Experiment2Feedback):
             # one corrective retry with the specific parse error; a malformed
             # reply must not silently drop this round's feedback
             logger.warning(f"feedback JSON parse failed ({e}); one corrective retry")
+            retry_prompt = usr_prompt + (
+                f"\n\nYour previous reply was NOT valid JSON ({e}). Respond again with "
+                "EXACTLY the JSON keys specified, no markdown fences, no commentary."
+            )
+            if _fb_budget is not None:
+                # re-measure the ACTUAL retry request (2026-09-13: the retry
+                # used to re-record the stale pre-retry blob count)
+                _fb_budget.verify_final(retry_prompt, sys_prompt, _s, retry=1)
             retry = APIBackend().build_messages_and_create_chat_completion(
-                user_prompt=usr_prompt
-                + f"\n\nYour previous reply was NOT valid JSON ({e}). Respond again with "
-                "EXACTLY the JSON keys specified, no markdown fences, no commentary.",
+                user_prompt=retry_prompt,
                 system_prompt=sys_prompt,
                 json_mode=True,
             )
             r = json.loads(retry)
 
-        # batch-3: replace-best is decided by CODE from the evaluation table,
-        # not trusted from the model: only a non-redundant factor with
-        # tier1_retention >= 0.3 qualifies (matches the veto semantics).
+        # batch-3 + 2026-09-13 fix: replace-best is decided by CODE from the
+        # evaluation table, not trusted from the model. A factor qualifies
+        # only if accepted AND non-redundant AND tier1_retention >= floor.
+        # Under eval_v2 (status column present) it must additionally be in
+        # CANDIDATE_REVIEW state (not DIAGNOSTIC_ONLY / DATA_INVALID / ...)
+        # with enough next-open months, next-open retention above its own
+        # floor, and a next-open residual IC sign that matches the declared
+        # direction — otherwise a close-only retention could push a factor
+        # whose execution口径 leg is nearly empty into SOTA
+        # (Trace.get_sota_hypothesis_and_experiment reads only `decision`).
+        # Legacy rows (eval_v2 off, no status key) keep the legacy rule.
         def _qualified(df: pd.DataFrame | None) -> list[str]:
             if not isinstance(df, pd.DataFrame) or df.empty:
                 return []
+            min_ret = float(getattr(self.setting, "screen_min_retention", 0.3))
+            min_no_ret = float(getattr(self.setting, "screen_min_no_retention", 0.3))
+            min_no_months = int(getattr(self.setting, "screen_min_no_months", 24))
             out = []
             for _, row in df.iterrows():
                 if row.get("accepted") is not True:
                     continue
+                status = row.get("status")
+                if status is not None and status != "CANDIDATE_REVIEW":
+                    continue  # v2: only the candidate queue state may qualify
                 ret = row.get("tier1_retention")
-                if ret is not None and pd.notna(ret) and float(ret) >= 0.3:
-                    out.append(str(row.get("factor")))
+                if ret is None or pd.isna(ret) or float(ret) < min_ret:
+                    continue
+                if status == "CANDIDATE_REVIEW":
+                    no_ret = row.get("tier1_no_retention")
+                    no_months = row.get("tier1_no_n_months")
+                    no_resid = row.get("tier1_no_ic_mean")
+                    direction = row.get("expected_direction")
+                    if (
+                        no_ret is None
+                        or pd.isna(no_ret)
+                        or float(no_ret) < min_no_ret
+                        or no_months is None
+                        or pd.isna(no_months)
+                        or int(no_months) < min_no_months
+                        or no_resid is None
+                        or pd.isna(no_resid)
+                        or float(no_resid) == 0
+                        or direction not in (1, -1)
+                        or (1 if float(no_resid) > 0 else -1) != direction
+                    ):
+                        continue
+                out.append(str(row.get("factor")))
             return out
 
         qualified = _qualified(current)
@@ -1658,7 +1766,8 @@ class CBFactorExperiment2Feedback(Experiment2Feedback):
                 str(r.get("Observations", ""))
                 + f"\n[System override: 'Replace Best Result' set to {'yes' if decision else 'no'} "
                 f"by code - qualifying factors: {qualified or 'none'} "
-                "(non-redundant AND tier1_retention >= 0.3).]"
+                "(accepted AND non-redundant AND retention floors AND next-open "
+                "direction agreement; CANDIDATE_REVIEW state only under eval_v2).]"
             )
             logger.info(f"replace-best decision override: model={model_decision} -> code={decision} ({qualified})")
 

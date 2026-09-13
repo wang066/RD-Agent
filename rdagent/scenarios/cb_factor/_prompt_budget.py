@@ -74,13 +74,27 @@ class PromptBudget:
         self.tokens_in: int | None = None
         self.sha: str | None = None
 
-    def assemble(self, required: list[tuple[str, str]], optional: list[tuple[str, str]]) -> str:
+    def assemble(
+        self,
+        required: list[tuple[str, str]],
+        optional: list[tuple[str, str]],
+        reserve_tokens: int = 0,
+    ) -> str:
+        """Concatenate required + optional parts under ``budget - reserve_tokens``.
+
+        ``reserve_tokens`` is the measured size of the fixed request parts that
+        surround the blob (system prompt, template wrapper, retry-suffix
+        headroom) — the blob budget must net them out so the FINAL request,
+        not just the blob, stays under the stage budget.
+        """
+        cap = self.budget - int(reserve_tokens)
         for name, text in required:
             req_tokens = sum(count_tokens(t) for _, t in required)
-            if req_tokens > self.budget:
+            if req_tokens > cap:
                 raise RuntimeError(
                     f"PROMPT_BUDGET[{self.stage}]: required parts alone are ~{req_tokens} "
-                    f"tokens > budget {self.budget}; refusing to send an over-budget "
+                    f"tokens > working budget {cap} (stage budget {self.budget} - reserve "
+                    f"{reserve_tokens}); refusing to send an over-budget "
                     "request (engineering limit, not a factor verdict)"
                 )
         parts: list[tuple[str, str, bool]] = [(n, t, False) for n, t in required]
@@ -90,7 +104,7 @@ class PromptBudget:
         # make progress (a part that cannot shrink char-wise is dropped to a
         # placeholder), and the guard bounds the loop defensively
         guard = 0
-        while total > self.budget and guard < 40:
+        while total > cap and guard < 40:
             guard += 1
             optionals = [(i, p) for i, p in enumerate(parts) if p[2]]
             if not optionals:
@@ -98,7 +112,7 @@ class PromptBudget:
             i, (name, text, _opt) = max(optionals, key=lambda ip: len(ip[1][1]))
             if not text:
                 break
-            over = total - self.budget
+            over = total - cap
             old_tokens = count_tokens(text)
             trimmed, _ = trim_to_tokens(text, max(0, old_tokens - over))
             if count_tokens(trimmed) >= old_tokens:
@@ -113,6 +127,87 @@ class PromptBudget:
         self.tokens_in = total
         self.sha = hashlib.sha256(combined.encode("utf-8", errors="ignore")).hexdigest()[:12]
         return combined
+
+    def final_render(
+        self,
+        required: list[tuple[str, str]],
+        optional: list[tuple[str, str]],
+        render,
+        system_prompt: str = "",
+        setting=None,
+        retry_reserve_tokens: int = 128,
+        extra: dict | None = None,
+    ):
+        """Assemble the blob, render the FINAL user prompt via ``render(blob)``,
+        then measure the true request (final user + system prompts) and, while
+        it exceeds the stage budget, re-assemble with a larger reserve and
+        re-render (bounded loop).
+
+        2026-09-13 fix: the budget used to cap only the assembled blob, but
+        the final template re-embedded some parts (hypothesis, task details,
+        RAG, target hypothesis) and added a system prompt — the actual request
+        could far exceed the nominal budget. ``render`` must embed the blob
+        exactly ONCE. ``retry_reserve_tokens`` keeps headroom for a
+        corrective-retry suffix (see verify_final). Records the true token
+        count when ``setting`` is given. Returns the final user prompt.
+        """
+        fixed = count_tokens(system_prompt)
+        reserve = retry_reserve_tokens
+        final = ""
+        for _ in range(6):
+            blob = self.assemble(required, optional, reserve_tokens=fixed + reserve)
+            final = render(blob)
+            total = count_tokens(final) + fixed
+            if total <= self.budget:
+                break
+            over = total - self.budget
+            self.cuts.append(
+                f"final-prompt overflow: ~{total}>{self.budget}; re-assembling with +{over + 64} reserve"
+            )
+            reserve += over + 64
+        self.tokens_in = count_tokens(final) + fixed
+        self.sha = hashlib.sha256(
+            (final + "\x00" + system_prompt).encode("utf-8", errors="ignore")
+        ).hexdigest()[:12]
+        if self.tokens_in > self.budget:
+            raise RuntimeError(
+                f"PROMPT_BUDGET[{self.stage}]: final request ~{self.tokens_in} tokens > "
+                f"budget {self.budget} even after trimming optional parts and 6 re-assembly "
+                "passes; refusing to send an over-budget request (engineering limit, not "
+                "a factor verdict)"
+            )
+        if setting is not None:
+            self.record(setting, extra=extra)
+        return final
+
+    def verify_final(
+        self,
+        user_prompt: str,
+        system_prompt: str = "",
+        setting=None,
+        retry: int = 1,
+        extra: dict | None = None,
+    ) -> None:
+        """Re-measure an already-built request against the stage budget.
+
+        Used for corrective-retry prompts (the original user prompt plus an
+        appended error suffix): the retry must also stay under the cap and the
+        recorded token count must reflect the request ACTUALLY sent, not the
+        pre-retry blob (2026-09-13 fix: the retry used to re-record the stale
+        blob count with a retry flag). Raises on overflow instead of sending.
+        """
+        total = count_tokens(user_prompt) + count_tokens(system_prompt)
+        self.tokens_in = total
+        self.sha = hashlib.sha256(
+            (user_prompt + "\x00" + system_prompt).encode("utf-8", errors="ignore")
+        ).hexdigest()[:12]
+        if total > self.budget:
+            raise RuntimeError(
+                f"PROMPT_BUDGET[{self.stage}]: request ~{total} tokens > budget {self.budget}; "
+                "refusing to send an over-budget request (engineering limit, not a factor verdict)"
+            )
+        if setting is not None:
+            self.record(setting, retry=retry, extra=extra)
 
     def record(self, setting, extra: dict | None = None, retry: int = 0) -> None:
         """Logger + shared append-only metrics line (no-op without a shared root)."""

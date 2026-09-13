@@ -67,14 +67,34 @@ assert "hyp 5" in text, "older hypothesis one-liners missing"
 assert "hyp 6" in text and "hyp 7" in text, "kept rounds must render full detail"
 print("trimmed history OK: 8 rounds -> 2 full + 6 one-liners")
 
-# ---------------- 2. budgeted prepare_context + metrics ----------------
+# ---------------- 2. budgeted hypothesis gen + metrics ----------------
+# (2026-09-13: budgeting moved from prepare_context into gen(), where the
+# real system prompt exists and is measured — the metrics line now comes
+# from gen(); prepare_context still returns the raw trimmed history)
 gen = CBFactorHypothesisGen(CBFactorScenario())
 ctx, flag = gen.prepare_context(trace)
 assert flag is True
 assert "Older trials condensed" in ctx["hypothesis_and_feedback"]
+
+import rdagent.scenarios.cb_factor.proposal as proposal_mod
+
+
+class _FakeHypBackend:
+    def build_messages_and_create_chat_completion(self, *a, **kw):
+        return json.dumps(
+            {"hypothesis": "budgeted hyp", "reason": "r", "concise_reason": "c"}
+        )
+
+
+proposal_mod.APIBackend = _FakeHypBackend
+hyp = gen.gen(trace)
+assert hyp.hypothesis == "budgeted hyp"
 metrics = (SBP / "cache" / "prompt_metrics.jsonl").read_text().strip().splitlines()
-assert any(json.loads(l)["stage"] == "hypothesis" for l in metrics), metrics
-print("budgeted prepare_context OK + prompt_metrics.jsonl written")
+hyp_lines = [json.loads(l) for l in metrics if json.loads(l)["stage"] == "hypothesis"]
+assert hyp_lines, metrics
+assert hyp_lines[-1]["tokens_in"] <= hyp_lines[-1]["budget"], hyp_lines[-1]
+print(f"budgeted gen() OK + prompt_metrics.jsonl written "
+      f"(tokens_in={hyp_lines[-1]['tokens_in']} <= {hyp_lines[-1]['budget']})")
 
 # ---------------- 3. one factor per round + direction ----------------
 h2e = CBFactorHypothesis2Experiment()

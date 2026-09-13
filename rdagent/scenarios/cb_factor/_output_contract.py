@@ -6,8 +6,13 @@ malformed output becomes an explicit DATA_INVALID engineering state instead
 of feeding garbage into IC/dedup or landing in the factor repository.
 
 `validate_factor_frame` is pure pandas/numpy with fixed rules:
-- required columns trade_date / ts_code / factor_value;
-- trade_date integer-like within [start_date, end_date]; ts_code non-null;
+- exactly the three contract columns trade_date / ts_code / factor_value
+  (extra columns are rejected);
+- trade_date numeric, FINITE (inf rejected before any int cast — an inf
+  previously raised OverflowError and was misclassified as
+  EXECUTION_FAILED instead of DATA_INVALID) and integer-valued;
+  within [start_date, end_date];
+- ts_code non-null and non-empty strings (numeric ids rejected);
 - factor_value numeric-coercible, at least one finite value, and the finite
   subset must be non-degenerate (not a single constant across the window);
 - (trade_date, ts_code) unique;
@@ -37,14 +42,24 @@ def validate_factor_frame(
     missing = [c for c in ("trade_date", "ts_code", "factor_value") if c not in vals.columns]
     if missing:
         return False, f"missing required columns {missing} (three-column contract)"
+    extra = [c for c in vals.columns if c not in ("trade_date", "ts_code", "factor_value")]
+    if extra:
+        return False, f"unexpected extra columns {extra} (three-column contract)"
     dates = pd.to_numeric(vals["trade_date"], errors="coerce")
     if dates.isna().any():
         return False, "trade_date contains non-numeric values"
-    d_min, d_max = int(dates.min()), int(dates.max())
+    dvals = dates.to_numpy(dtype=float)
+    if not np.isfinite(dvals).all():
+        return False, "trade_date contains non-finite values (inf/nan)"
+    if not bool(np.all(dvals == np.floor(dvals))):
+        return False, "trade_date contains non-integer values (fractional dates)"
+    d_min, d_max = int(dvals.min()), int(dvals.max())
     if d_min < int(start_date) or d_max > int(end_date):
         return False, f"trade_date range [{d_min},{d_max}] outside window [{start_date},{end_date}]"
     if vals["ts_code"].isna().any():
         return False, "ts_code contains nulls"
+    if not vals["ts_code"].map(lambda v: isinstance(v, str) and bool(v.strip())).all():
+        return False, "ts_code must be non-empty strings (numeric ids rejected)"
     fv = pd.to_numeric(vals["factor_value"], errors="coerce")
     if fv.notna().sum() == 0:
         return False, "factor_value has no numeric values (all-NaN or non-numeric)"

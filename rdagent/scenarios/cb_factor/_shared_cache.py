@@ -50,6 +50,16 @@ _FAILURE_LOG = "cache_failures.jsonl"
 
 CACHE_ALGO_VERSION = 2
 
+FORWARD_SEMANTICS_VERSION = 4
+"""Forward-return semantics version embedded in cache filenames.
+
+v4 (2026-09-13): calendar-anchored targets — a missing/invalid price at the
+exact panel-calendar target day yields NaN instead of a silent skip to the
+next available row (both the close ``tail_fill='nan'`` path and next-open).
+Any bump here MUST change the filenames of every forward-return cache so
+pre-v4 caches are never reused.
+"""
+
 
 def _month_end_set(dates: "pd.Series[int]") -> set[int]:
     """Month-end trade dates present in ``dates`` (same rule as runner)."""
@@ -59,21 +69,79 @@ def _month_end_set(dates: "pd.Series[int]") -> set[int]:
 def build_monthend_slice(src_parquet: Path) -> pd.DataFrame:
     """Extract month-end rows from one warehouse parquet as float32 matrix.
 
-    Predicate pushdown: only the trade_date column is decoded first; the full
-    read then filters to month-end rows, so the transient footprint is the
-    slice itself, not the whole daily matrix.
+    Streaming two-pass (2026-09-13 fix): read only the trade_date column to
+    find month-end dates, then ``iter_batches`` over the file keeping
+    month-end rows batch by batch. The previous ``pq.read_table(filters=...)``
+    relied on row-group statistics; for sparse/constant matrices that
+    compress >100:1 (observed: a <10 MB parquet demanding >4 GB when
+    decompressed because pushdown could not skip row groups) the transient
+    footprint was the FULL decompressed file — the cgroup OOM that killed
+    every cold strict-build acceptance run at <=6 GB. Batch-wise filtering
+    bounds the transient to one batch regardless of compression ratio.
     """
-    dates = pq.read_table(src_parquet, columns=["trade_date"]).column("trade_date").to_pylist()
+    pf = pq.ParquetFile(src_parquet)
+    dates = pf.read(columns=["trade_date"]).column("trade_date").to_pylist()
     me = _month_end_set(pd.Series(dates, dtype="int64"))
-    table = pq.read_table(src_parquet, filters=[("trade_date", "in", sorted(me))])
-    df = table.to_pandas()
+    frames = []
+    for batch in pf.iter_batches(batch_size=20_000):
+        df = batch.to_pandas()
+        if "trade_date" not in df.columns and df.index.name == "trade_date":
+            # pandas-metadata index layout: batch.to_pandas() restores the
+            # index instead of a column (warehouse files use both layouts)
+            df = df.reset_index()
+        df = df[df["trade_date"].isin(me)]
+        if not df.empty:
+            frames.append(df)
+    if not frames:
+        return pd.DataFrame()
+    df = pd.concat(frames, ignore_index=True)
     if "trade_date" in df.columns:
         df = df.set_index("trade_date")
+    # wide-matrix contract guard (2026-09-13): month-end cross-sections are
+    # trade_date x ts_code WIDE matrices with a unique trade_date axis.
+    # Long-format warehouse files (legacy 'rating' / 'maturity' exports:
+    # trade_date/ts_code/value rows) used to reach the duplicated-index .loc
+    # below and explode — a 1.9M-row 3-column file materialized an 88M-row
+    # intermediate (~2.5 GB), which OOM-killed every cold strict-build
+    # acceptance run at <=6 GB. Refuse loudly; ensure() records it and the
+    # dedup loop treats the factor as "no slice available".
+    if "ts_code" in df.columns or bool(df.index.duplicated().any()):
+        raise ValueError(
+            f"{src_parquet.name}: not a wide trade_date x ts_code matrix "
+            "(ts_code column present or duplicated trade_date axis); "
+            "refusing to build a month-end slice"
+        )
     df = df.apply(pd.to_numeric, errors="coerce")
     df.index = df.index.astype(int)
     me_in_index = _month_end_set(pd.Series(df.index.values, dtype="int64"))
-    df = df.loc[[d for d in df.index if d in me_in_index]]
+    # boolean mask, NOT .loc[list]: a duplicated index would multiply rows
+    # (defense in depth behind the guard above)
+    df = df[df.index.isin(me_in_index)]
     return df.sort_index().astype("float32")
+
+
+def release_arrow_memory() -> None:
+    """Return pyarrow's cached allocations to the OS.
+
+    Observed 2026-09-12: building the full 731-slice cache in one process blew
+    past a 2.5 GB cgroup (three OOM kills) because the arrow allocator keeps
+    freed buffers. Called periodically during bulk builds.
+    """
+    try:
+        import pyarrow as pa
+
+        pa.default_memory_pool().release_unused()
+    except Exception:  # noqa: BLE001 - best effort only
+        pass
+
+
+# migrate_slice_file() was removed 2026-09-13: it stamped unverified legacy
+# slice content with the CURRENT strict key (mtime_ns of the source at
+# migration time) with no content comparison, so a stale slice would pass
+# strict validation forever (and builds stayed 0, hiding the substitution).
+# Strict-mode correctness relies on slices being built by build_monthend_slice
+# for the exact source stat; pre-seeding from legacy files is no longer
+# supported — a strict rollout pays the one-time rebuild.
 
 
 class MonthEndSliceStore:
@@ -99,6 +167,10 @@ class MonthEndSliceStore:
         self.algo_version = int(algo_version)
         self.builds = 0
         """Slices built by this instance (observability for the dedup loop)."""
+        self._refused: set[str] = set()
+        """Names whose source violates the wide-matrix contract; build
+        attempts are not retried within this instance (each would only
+        re-raise, and per-eval retries would spam the failure log)."""
         self.failure_log = Path(root) / _FAILURE_LOG
         # Directory index: one scandir pass instead of one glob per factor name
         # (the shared mount is FUSE-backed; per-name globs over ~730 entries
@@ -232,6 +304,15 @@ class MonthEndSliceStore:
                     old.unlink()
                 except OSError:
                     pass
+        if not final.exists():
+            # mixed-mode race (2026-09-13): a concurrent writer's sweep can
+            # remove our final AFTER our replace, transiently leaving zero
+            # files for this name. Content is deterministic from the source,
+            # so rewrite once; the next reader/ensure would rebuild anyway,
+            # this just keeps the settled state non-empty.
+            tmp = self.dir / f".tmp_{final.name}.{os.getpid()}.parquet"
+            df.to_parquet(tmp)
+            os.replace(tmp, final)
         if self._index is not None:
             # the sweep leaves exactly one file for this name on disk
             key = (int(mtime_s), int(size) if self.strict else None, int(ver) if self.strict else None)
@@ -256,8 +337,18 @@ class MonthEndSliceStore:
         df = self.get(name, key=key if self.strict else None)
         if df is not None:
             return df
+        if name in self._refused:
+            return None  # known non-matrix source; do not retry this session
         try:
             df = build_monthend_slice(src_parquet)
+        except ValueError as e:
+            # contract refusal (long-format / duplicated-axis source): record
+            # once, skip for this store instance
+            self._refused.add(name)
+            self._record_failure(
+                "slice_build", name, f"{type(e).__name__}: {e} (src={src_parquet})"
+            )
+            return None
         except Exception as e:  # noqa: BLE001 - recorded, not swallowed
             self._record_failure(
                 "slice_build", name, f"{type(e).__name__}: {e} (src={src_parquet})"
@@ -268,9 +359,17 @@ class MonthEndSliceStore:
         return df
 
     def prebuild(self, refs: dict[str, Path]) -> int:
-        """Incrementally materialize missing slices; returns how many were built."""
+        """Incrementally materialize missing slices; returns how many were built.
+
+        Bulk builds release the arrow allocator every 50 slices: without that,
+        a cold 731-slice build exceeded a 2.5 GB cgroup (2026-09-12, three OOM
+        kills) even though every individual slice is tiny.
+        """
         for name, path in refs.items():
             self.ensure(name, path)
+            if self.builds and self.builds % 50 == 0:
+                release_arrow_memory()
+        release_arrow_memory()
         return self.builds
 
 
@@ -283,12 +382,16 @@ def forward_returns_path(root: str, holding: int, start: str, end: str) -> Path:
 def compute_forward_returns_vectorized(cb_daily: pd.DataFrame, holding_days: int = 20, tail_fill: str = "last") -> pd.DataFrame:
     """Vectorized drop-in for ``ic_analyzer.compute_forward_returns``.
 
-    Same semantics (tail_fill 'last' = legacy final-close fallback, 'nan' =
-    incomplete holding periods un-evaluable; batch-2), same row order, but
-    O(width) memory instead of a list-of-dicts intermediate that was ~5-10x
-    the final frame on the ~685k-row panel. Kept in sync with myAKShare's
-    ic_analyzer by shared_cache_parity_check / forward_returns_v3_parity_check.
+    Kept in sync with myAKShare's ic_analyzer (2026-09-13 语义 v4): tail_fill
+    'last' = legacy drop-then-shift final-close fallback (unchanged); 'nan' =
+    calendar-anchored — the target is the bond's close on the holding_days-th
+    PANEL-WIDE calendar trading day after T; a missing row or invalid close
+    (NaN/<=0) at that calendar day yields NaN instead of silently skipping to
+    the next available row. Same row order, O(width) memory instead of a
+    list-of-dicts intermediate.
     """
+    if tail_fill == "nan":
+        return _calendar_forward_returns(cb_daily, holding_days)
     df = cb_daily[["trade_date", "ts_code", "close"]].copy()
     df["close"] = pd.to_numeric(df["close"], errors="coerce")
     df = df.dropna(subset=["close"])
@@ -296,15 +399,53 @@ def compute_forward_returns_vectorized(cb_daily: pd.DataFrame, holding_days: int
     df = df.sort_values(["ts_code", "trade_date"])
     g = df.groupby("ts_code", sort=False)["close"]
     future = g.shift(-holding_days)
-    if tail_fill == "nan":
-        fwd = (future / df["close"] - 1.0) * 100.0
-    else:
-        last = g.transform("last")
-        fwd = (future.fillna(last) / df["close"] - 1.0) * 100.0
+    last = g.transform("last")
+    fwd = (future.fillna(last) / df["close"] - 1.0) * 100.0
     return pd.DataFrame(
         {
             "trade_date": df["trade_date"].to_numpy(),
             "ts_code": df["ts_code"].to_numpy(),
+            f"fwd_ret_{holding_days}d": fwd.to_numpy(),
+        }
+    )
+
+
+def _calendar_forward_returns(cb_daily: pd.DataFrame, holding_days: int) -> pd.DataFrame:
+    """Calendar-anchored forward returns (mirror of myAKShare 语义 v4).
+
+    fwd(T) = close at panel-calendar position ord(T)+holding_days / close(T).
+    Missing row or invalid close (NaN/<=0) at the target calendar day, or an
+    incomplete tail, yields NaN (un-evaluable) — never a silent skip to the
+    next available row. Two left-merges on (ts_code, calendar ordinal); no
+    cartesian expansion. Signal rows require a valid own-day close (row
+    coverage identical to the legacy drop-then-shift version).
+    """
+    import numpy as np
+
+    df = cb_daily[["trade_date", "ts_code", "close"]].copy()
+    df["close"] = pd.to_numeric(df["close"], errors="coerce")
+    df = df.sort_values(["ts_code", "trade_date"], kind="mergesort")
+    cal = np.unique(df["trade_date"].to_numpy())
+    ord_map = {d: i for i, d in enumerate(cal)}
+    valid = df[df["close"].notna() & (df["close"] > 0)].copy()
+    valid["_ord"] = valid["trade_date"].map(ord_map)
+    # panel is unique per (ts_code, trade_date); defensive dedup keeps merges
+    # from exploding rows if a duplicate ever slips in
+    valid = valid.drop_duplicates(["ts_code", "_ord"], keep="last")
+    sig = valid.rename(columns={"close": "_base_price"})
+    sig["_target_ord"] = sig["_ord"] + holding_days
+    out = sig.merge(
+        valid[["ts_code", "_ord", "close"]].rename(
+            columns={"_ord": "_target_ord", "close": "_target_price"}
+        ),
+        on=["ts_code", "_target_ord"],
+        how="left",
+    )
+    fwd = (out["_target_price"] / out["_base_price"] - 1.0) * 100.0
+    return pd.DataFrame(
+        {
+            "trade_date": out["trade_date"].to_numpy(),
+            "ts_code": out["ts_code"].to_numpy(),
             f"fwd_ret_{holding_days}d": fwd.to_numpy(),
         }
     )
@@ -323,13 +464,24 @@ def cbdaily_cache_path(root: str, start: str, end: str) -> Path:
     return d / f"cb_daily_{start}_{end}.parquet"
 
 
-def source_dir_fingerprint(directory: Path, pattern: str = "*.parquet") -> tuple[int, int, int]:
-    """Cheap identity of a raw-source directory: (file count, max mtime_ns,
-    total bytes). Used to version the cb_daily / forward-return single-file
-    caches so a source refresh invalidates them without loading anything."""
-    n_files = 0
-    max_mtime = 0
-    total = 0
+def source_dir_fingerprint(directory: Path, pattern: str = "*.parquet") -> str:
+    """Identity of a raw-source directory: sha256 over the sorted per-file
+    (name, size, mtime_ns) tuples (hex, first 16 chars). Used to version the
+    cb_daily / forward-return single-file caches so a source refresh
+    invalidates them without loading anything.
+
+    2026-09-13 fix: previously (file count, max mtime_ns, total bytes), which
+    collided when a non-newest file was rewritten with the same size — its
+    mtime stayed under the directory max and the fingerprint did not change.
+    The per-file form catches every rewrite that updates mtime (the normal
+    case). A rewrite that deliberately PRESERVES mtime (cp -p / rsync -a /
+    touch -r) is still invisible; bump the relevant semantics version in that
+    case.
+    """
+    import hashlib
+
+    h = hashlib.sha256()
+    entries = []
     for entry in os.scandir(directory):
         if not entry.name.endswith(pattern[1:]) or entry.name.startswith(".tmp_"):
             continue
@@ -337,16 +489,19 @@ def source_dir_fingerprint(directory: Path, pattern: str = "*.parquet") -> tuple
             st = entry.stat()
         except OSError:
             continue
-        n_files += 1
-        max_mtime = max(max_mtime, st.st_mtime_ns)
-        total += st.st_size
-    return (n_files, max_mtime, total)
+        entries.append((entry.name, st.st_size, st.st_mtime_ns))
+    for name, size, mtime_ns in sorted(entries):
+        h.update(f"{name}\t{size}\t{mtime_ns}\n".encode("utf-8"))
+    return h.hexdigest()[:16]
 
 
-def versioned_cache_path(root: str, subdir: str, base_name: str, fingerprint: tuple[int, int, int]) -> Path:
+def versioned_cache_path(
+    root: str, subdir: str, base_name: str, fingerprint: str, version: int = 0
+) -> Path:
     """Path for a single-file shared cache whose inputs are summarized by
-    ``fingerprint`` (see source_dir_fingerprint); the fingerprint is embedded
-    in the filename so changed inputs never reuse a stale cache."""
+    ``fingerprint`` (see source_dir_fingerprint) and whose semantics are
+    identified by ``version``; both are embedded in the filename so changed
+    inputs or a semantics bump never reuse a stale cache."""
     d = Path(root) / subdir
     d.mkdir(parents=True, exist_ok=True)
-    return d / f"{base_name}__f{fingerprint[0]}_{fingerprint[1]}_{fingerprint[2]}.parquet"
+    return d / f"{base_name}__f{fingerprint}_v{int(version)}.parquet"

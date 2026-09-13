@@ -103,6 +103,14 @@ class CBFactorSettings(BasePropSetting):
     next-open residual IC sign."""
     screen_min_bonds: int = 50
     screen_min_retention: float = 0.3
+    screen_min_no_months: int = 24
+    """Next-open (execution-口径) side of the screen: >=screen_min_no_months
+    months with a valid next-open residual IC and tier1_no_retention >=
+    screen_min_no_retention. Added 2026-09-13: close-to-close retention alone
+    let candidates through whose next-open leg had almost no evaluable
+    months (calendar-anchored v4 semantics make missing opens NaN instead of
+    silently skipping, so the next-open month count is now a real gate)."""
+    screen_min_no_retention: float = 0.3
     prefix_check_cutoff: int = 20240630
     """Future-data prefix recompute: rerun the factor code on the snapshot
     truncated at this date; values on earlier dates must be unchanged."""

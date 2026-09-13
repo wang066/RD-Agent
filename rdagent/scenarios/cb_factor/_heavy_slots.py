@@ -7,11 +7,18 @@ files on the shared myAKShare bind mount, NOT with an in-process semaphore.
 
 Lease protocol (lock-free for readers, one lock file per slot):
 - acquire = ``os.open(path, O_CREAT | O_EXCL)`` — atomic on POSIX and Windows;
-- the holder rewrites its lock file (write-temp + ``os.replace``) every
-  ``heartbeat_s`` so the mtime stays fresh even on mounts where ``utime`` is
-  unreliable — a missing heartbeat ages the mtime past ``ttl_s`` and any
-  waiter may steal the slot (crashed container self-heals);
-- release = unlink. Content is advisory only (holder id for diagnostics).
+- the lock file embeds a random owner token; the holder rewrites it
+  (write-temp + ``os.replace``) every ``heartbeat_s`` so the mtime stays
+  fresh even on mounts where ``utime`` is unreliable — a missing heartbeat
+  ages the mtime past ``ttl_s`` and any waiter may steal the slot (crashed
+  container self-heals);
+- release / heartbeat touch the file ONLY after re-reading it and matching
+  the embedded token (2026-09-13 fix): previously a stale holder that woke
+  up after its slot had been stolen would unconditionally unlink or
+  overwrite the NEW holder's lock, re-opening the slot while the new holder
+  was running (over-admission). The read-then-act check still has a tiny
+  TOCTOU window by design — this is advisory cross-container locking, not a
+  mutex; it closes the minutes-wide stale-release window.
 
 Memory accounting per heavy task (``heavy_metrics.jsonl`` next to the slice
 cache): process-tree RSS peak sampled from /proc (containers), cgroup memory
@@ -32,6 +39,7 @@ import subprocess
 import socket
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
@@ -105,6 +113,7 @@ class HeavySlotLease:
         self.heartbeat_s = float(heartbeat_s)
         self.poll_s = float(poll_s)
         self.holder = holder or f"{socket.gethostname()}#{os.getpid()}"
+        self._token = uuid.uuid4().hex
         self._path: Path | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -112,14 +121,31 @@ class HeavySlotLease:
     def _write_holder(self, path: Path) -> None:
         tmp = path.parent / f".tmp_{path.name}.{os.getpid()}"
         tmp.write_text(
-            json.dumps({"holder": self.holder, "pid": os.getpid(), "ts": round(time.time(), 3)}),
+            json.dumps(
+                {
+                    "holder": self.holder,
+                    "pid": os.getpid(),
+                    "token": self._token,
+                    "ts": round(time.time(), 3),
+                }
+            ),
             encoding="utf-8",
         )
         os.replace(tmp, path)
 
+    def _still_owner(self, path: Path) -> bool:
+        """True only if the lock file still carries THIS lease's token."""
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return isinstance(data, dict) and data.get("token") == self._token
+
     def _heartbeat_loop(self, path: Path) -> None:
         while not self._stop.wait(self.heartbeat_s):
             try:
+                if not self._still_owner(path):
+                    return  # slot stolen: never touch the new holder's file
                 self._write_holder(path)
             except OSError:
                 return  # slot stolen or mount gone; stop touching it
@@ -169,8 +195,12 @@ class HeavySlotLease:
             self._thread.join(timeout=5.0)
             self._thread = None
         if self._path is not None:
+            # ownership check: if this lease went stale and the slot was
+            # stolen, the file on disk belongs to the new holder — unlinking
+            # it would re-open the slot mid-task (over-admission)
             try:
-                self._path.unlink()
+                if self._still_owner(self._path):
+                    self._path.unlink()
             except OSError:
                 pass
             self._path = None
@@ -274,9 +304,18 @@ def run_with_watch(
 ) -> dict:
     """``subprocess.run`` replacement for heavy children: same captured
     output, plus an RSS watchdog. Returns
-    ``{returncode, stdout, stderr, reason, peak_rss_bytes, duration_s}`` where
-    ``reason`` is ``None`` (exited on its own), ``"timeout"`` or
-    ``"rss_kill"`` (both kill the whole process group)."""
+    ``{returncode, stdout, stderr, reason, peak_rss_bytes, cg_peak_delta_bytes,
+    duration_s}`` where ``reason`` is ``None`` (exited on its own),
+    ``"timeout"`` or ``"rss_kill"`` (both kill the whole process group).
+
+    Kill decision (2026-09-13): the sampled process-tree RSS may miss a peak
+    that fits between two ``poll_s`` samples, so when the cgroup exposes a
+    monotonic ``memory.peak`` the delta since task start joins the decision
+    (kill if EITHER the sampled tree RSS or the cgroup peak delta exceeds the
+    limit). On shared-cgroup hosts that delta includes neighbours' memory —
+    keep the limit loose enough or raise ``poll_s`` granularity accordingly.
+    After a kill the child is reaped (``wait``) so ``returncode`` is a real
+    value (typically -9) instead of None."""
     popen_kwargs: dict[str, Any] = {}
     if os.name == "posix":
         popen_kwargs["start_new_session"] = True
@@ -319,13 +358,22 @@ def run_with_watch(
     reason: str | None = None
     peak_rss: int | None = None
     limit_bytes = float(rss_limit_gb) * 1024**3 if rss_limit_gb and rss_limit_gb > 0 else 0.0
+    cg_peak_start = cgroup_memory_peak_bytes()
+    cg_peak_delta: int | None = None
     start = time.monotonic()
     while proc.poll() is None:
         rss = proc_tree_rss_bytes(proc.pid)
         if rss is not None:
             if peak_rss is None or rss > peak_rss:
                 peak_rss = rss
-            if limit_bytes and rss > limit_bytes:
+        if limit_bytes:
+            over_rss = rss is not None and rss > limit_bytes
+            if not over_rss:
+                cg_now = cgroup_memory_peak_bytes()
+                if cg_now is not None and cg_peak_start is not None:
+                    cg_peak_delta = max(cg_peak_delta or 0, cg_now - cg_peak_start)
+                    over_rss = cg_peak_delta > limit_bytes
+            if over_rss:
                 reason = "rss_kill"
                 _kill_tree()
                 break
@@ -334,6 +382,20 @@ def run_with_watch(
             _kill_tree()
             break
         time.sleep(max(0.2, poll_s))
+    if reason is not None:
+        # reap the killed child so returncode is meaningful, not None
+        try:
+            proc.wait(timeout=10.0)
+        except subprocess.TimeoutExpired:
+            _kill_tree()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+    else:
+        cg_now = cgroup_memory_peak_bytes()
+        if cg_now is not None and cg_peak_start is not None:
+            cg_peak_delta = max(cg_peak_delta or 0, cg_now - cg_peak_start)
     duration_s = time.monotonic() - start
     for t in readers:
         t.join(timeout=10.0)
@@ -343,6 +405,7 @@ def run_with_watch(
         "stderr": "".join(err_lines),
         "reason": reason,
         "peak_rss_bytes": peak_rss,
+        "cg_peak_delta_bytes": cg_peak_delta,
         "duration_s": duration_s,
     }
     if on_result is not None:

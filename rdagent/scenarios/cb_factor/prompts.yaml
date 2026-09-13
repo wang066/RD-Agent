@@ -273,11 +273,7 @@ factor_feedback_generation:
   system: |-
     You are a strict quantitative research reviewer for convertible-bond factors.
     Given the hypothesis, the implementation, and evaluation results, produce feedback JSON.
-  user: |-
-    Hypothesis: {{ hypothesis_text }}
-    Implementation details: {{ task_details }}
-    Evaluation results (current vs baseline):
-    {{ combined_result }}
+  tail: |-
     Veto semantics (enforced, be strict):
     - A row with rejected="REDUNDANT with ..." (including "(same-batch twin)") is a
       quarantined clone: treat it as a FAILED direction. The next hypothesis must move
@@ -287,9 +283,9 @@ factor_feedback_generation:
       by the ten known style exposures: do NOT count it as an improvement.
     - status=CANDIDATE_REVIEW only means the factor passed the mining-side initial
       screen (>=24 months, >=50-bond median month-end width, ten exposures,
-      retention >=0.3, declared direction matching the next-open residual IC). It is
-      NOT a research verdict and NOT production acceptance - host-side validation
-      still decides.
+      retention >=0.3, next-open months/retention floors, declared direction
+      matching the next-open residual IC). It is NOT a research verdict and NOT
+      production acceptance - host-side validation still decides.
     - rejected="SCREEN_FAIL ...", "DATA_INVALID ..." or "PIT_UNVERIFIED ..." are
       engineering/data outcomes rather than evidence against the economics:
       DATA_INVALID (future leakage or malformed output) kills the implementation;
@@ -298,13 +294,36 @@ factor_feedback_generation:
       vetoed axis by name in "Observations" and your "New Hypothesis" must be on a
       genuinely different economic driver.
     - "Replace Best Result" must be "yes" ONLY if at least one factor is non-redundant
-      AND has tier1_retention >= 0.3 with a stable-sign tier1 residual IC.
+      AND passes both retention floors (close and next-open) with a stable-sign
+      tier1 residual IC matching the declared direction.
     Respond in JSON with exactly these keys:
     { "Observations": "what the numbers say",
       "Feedback for Hypothesis": "was the hypothesis validated? why?",
       "New Hypothesis": "concrete direction for the next experiment",
       "Reasoning": "chain of reasoning",
       "Replace Best Result": "yes if current factors beat baseline, else no" }
+  user: |-
+    Hypothesis: {{ hypothesis_text }}
+    Implementation details: {{ task_details }}
+    Evaluation results (current vs baseline):
+    {{ combined_result }}
+    {{ tail }}
+  user_v2: |-
+    Research context - hypothesis, implementation details, and evaluation results
+    (current vs baseline):
+    {{ assembled }}
+    {{ tail }}
+
+factor_hypothesis_user_v2: |-
+  {{ assembled }}
+  Generate the next hypothesis following the output format and specification
+  given in the system prompt.
+
+factor_spec_user_v2: |-
+  {{ assembled }}
+  Generate the new {{ targets }} based on the information above, following the
+  output format specified in the system prompt. Every factor spec MUST declare
+  expected_direction (+1 or -1, the pre-committed sign of its residual IC).
 
 hypothesis_and_feedback: |-
   =========================================================
