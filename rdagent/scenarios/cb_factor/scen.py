@@ -155,7 +155,39 @@ class CBFactorScenario(Scenario):
         except OSError:
             files = []
         names = sorted(f.stem for f in files)
-        wh_sig = (len(files), max((f.stat().st_mtime_ns for f in files), default=0))
+        recent_first = bool(getattr(CB_FACTOR_SETTING, "catalog_recent_first", False))
+        # recency selection needs mtimes per factor; tie-break by name so a
+        # host-side bulk touch (all mtimes equal) degrades to alphabetical.
+        mtimes: dict[str, float] = {}
+        if recent_first:
+            for f in files:
+                try:
+                    mtimes[f.stem] = f.stat().st_mtime_ns
+                except OSError:
+                    mtimes[f.stem] = 0
+            # batch-5b left the legacy signature (len, max mtime) as-is; under
+            # recency selection the CHOICE depends on every member's mtime, so
+            # a same-count swap of a non-newest file would serve a stale map.
+            # Hash all pairs in this mode only (legacy path stays unchanged).
+            sig_extra = hashlib.md5(
+                "\n".join(f"{n}:{mtimes.get(n, 0)}" for n in names).encode()
+            ).hexdigest()[:10]
+            wh_sig = (len(files), max(mtimes.values(), default=0), sig_extra)
+        else:
+            wh_sig = (len(files), max((f.stat().st_mtime_ns for f in files), default=0))
+
+        def _select(group: list[str]) -> list[str]:
+            """Which members of an over-cap bucket the catalog shows.
+
+            Selection by recency, display stays alphabetical: consecutive
+            catalog builds differ by row content only, not by row order."""
+            if len(group) <= 60:
+                return group
+            if recent_first:
+                return sorted(
+                    n for _, n in sorted(((mtimes.get(n, 0), n) for n in group), key=lambda t: (-t[0], t[1]))[:60]
+                )
+            return group[:60]
 
         trial_names: list[str] = []
         if getattr(CB_FACTOR_SETTING, "use_trial_output", False):
@@ -221,12 +253,14 @@ class CBFactorScenario(Scenario):
                 f"Coverage: showing {shown_wh} of {len(names)} warehouse factors; the other "
                 f"{len(names) - shown_wh} are omitted by the 60-per-section cap but still exist - "
                 "do NOT treat absence from this list as evidence an idea is new."
+                + (" Omitted rows are the OLDEST in each section (most recently landed are kept)."
+                   if recent_first else "")
             )
         for theme, _keys in _THEME_RULES:
             group = themed.get(theme)
             if not group:
                 continue
-            shown = group[:60]  # cap each theme to keep the prompt bounded
+            shown = _select(group)
             section_stats.append((theme, len(group), len(shown)))
             if scen_v2 and len(group) > len(shown):
                 lines.append(f"\n## {theme} - showing {len(shown)} of {len(group)}")
@@ -235,7 +269,7 @@ class CBFactorScenario(Scenario):
             for n in shown:
                 lines.append(f"- {n}" + (f" -- {desc[n]}" if n in desc else ""))
         if ungrouped:
-            shown = ungrouped[:60]
+            shown = _select(ungrouped)
             section_stats.append(("Other", len(ungrouped), len(shown)))
             if scen_v2 and len(ungrouped) > len(shown):
                 lines.append(f"\n## Other - showing {len(shown)} of {len(ungrouped)}")
@@ -255,7 +289,7 @@ class CBFactorScenario(Scenario):
 
         self._semantic_map_cache = "\n".join(lines)
         self._semantic_map_sig = sig
-        self._log_catalog_coverage(names, section_stats, trial_names, len(desc), scen_v2)
+        self._log_catalog_coverage(names, section_stats, trial_names, len(desc), scen_v2, recent_first)
         logger.info(
             f"Semantic factor map built: {len(names)} factors (+{len(trial_names)} trial), "
             f"{len(desc)} with descriptions"
@@ -269,12 +303,15 @@ class CBFactorScenario(Scenario):
         trial_names: list[str],
         desc_count: int,
         scen_v2: bool,
+        recent_first: bool,
     ) -> None:
-        """Append one coverage snapshot per catalog REBUILD (not gated by scen_v2).
+        """Append one coverage snapshot per catalog REBUILD (not gated by any flag).
 
         Makes the silent per-section [:60] truncation auditable per inventory
         change: what the proposal stage could actually see vs what exists
-        (feeds the hidden-neighbor audit; never breaks prompting on failure)."""
+        (feeds the hidden-neighbor audit; never breaks prompting on failure).
+        ``selection`` records which 60 members each over-cap bucket kept,
+        so future reconciliations can rebuild the shown set per policy."""
         import json
         import socket
         import time
@@ -296,6 +333,7 @@ class CBFactorScenario(Scenario):
                 "trial_shown": min(len(trial_names), 60),
                 "desc_covered": desc_count,
                 "scen_v2": scen_v2,
+                "selection": "recent_first" if recent_first else "alphabetical",
             }
             with (root / "catalog_coverage.jsonl").open("a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")

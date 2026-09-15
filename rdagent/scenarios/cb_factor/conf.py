@@ -153,6 +153,26 @@ class CBFactorSettings(BasePropSetting):
     trial cache signature to a name hash. catalog_coverage.jsonl
     observability under shared_cache_root is NOT gated by this flag."""
 
+    # --- 2026-09-15 交接④ minimal step (recency-first catalog selection),
+    # default OFF; independent flag, independent rollback. Changes WHICH 60
+    # rows each over-cap theme bucket shows: most-recently-landed (parquet
+    # mtime desc) instead of alphabetical-first. Hidden-neighbor audit
+    # (64 rejections, 3 workers): 39% of redundancy vetoes had their closest
+    # neighbor silently dropped by the alphabetical [:60] (stock_ocfps hit
+    # 7x, cb_t0_session_excess_20d 4x); counterfactual replay shows the
+    # recency rule surfaces 14 of those 25 hidden neighbors (incl. all 7
+    # stock_ocfps hits) at the cost of hiding 5 single-hit alphabetical
+    # names - net visible 34/59 -> 43/59. Report:
+    # myAKShare data_storage/output/research/rdagent_scen_v2_canary_audit_20260915.
+    catalog_recent_first: bool = False
+    """When a theme bucket exceeds the 60-per-section cap, keep the 60 most
+    recently landed factors (mtime desc, name asc tie-break) instead of the
+    alphabetically first 60, and disclose the selection rule in the section
+    header. Freshly landed factors are the likeliest re-proposal targets;
+    alphabetical order is arbitrary w.r.t. that risk. A host-side bulk
+    operation that touches every parquet collapses mtimes to a tie and
+    degrades gracefully back to alphabetical (tie-break)."""
+
     # --- 2026-09-12 batch-4 (speed: cheap gates first), default OFF
     dedup_first: bool = False
     """Run the redundancy check BEFORE the IC-eval subprocess: a redundant
