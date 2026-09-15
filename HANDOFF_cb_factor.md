@@ -48,7 +48,7 @@ docker compose run --rm rdagent rdagent health_check --no-check-docker --no-chec
 
 **Git Bash 大坑**:容器内绝对路径 `/gi/...` 会被 MSYS 转成 Windows 路径,前缀 `MSYS_NO_PATHCONV=1` 或用 `//gi/...`。
 
-**容器变更准入(用户指令 2026-09-15)**:每次容器创建/重启,entrypoint 都会把源码挂载 `/app/RD-Agent-src` 的**整个工作树**(含一切未提交 WIP)rsync 进容器——重建=发布工作树全量。因此任何会随 rsync 进容器的变更必须**先单个验证**(对应冒烟/验收通过)才能重建/重启在挖 worker;重建前必须 `git status` 确认工作树只含已验证变更,未验证 WIP 先移出源码树或等待其验证。事故存档(2026-09-15):续跑升级重建时三份未验证 WIP(conf/scen/evolving_strategy)搭车入三容器约 40min,发现后待工作树清理再逐容器 `docker restart` 重新 rsync 恢复(打断成本已由 `--resume latest` 降为 ≤1 在途 step)。
+**容器变更准入(用户指令 2026-09-15)**:每次容器创建/重启,entrypoint 都会把源码挂载 `/app/RD-Agent-src` 的**整个工作树**(含一切未提交 WIP)rsync 进容器——重建=发布工作树全量。因此任何会随 rsync 进容器的变更必须**先单个验证**(对应冒烟/验收通过)才能重建/重启在挖 worker;重建前必须 `git status` 确认工作树只含已验证变更,未验证 WIP 先移出源码树或等待其验证。事故存档(2026-09-15):续跑升级重建时三份未验证 WIP(conf/scen/evolving_strategy)搭车入三容器约 40min,发现后待工作树清理再逐容器 `docker restart` 重新 rsync 恢复(打断成本已由 `--resume latest` 降为 ≤1 在途 step)。变更分级(C=flags-off 已提交/B=默认开行为变更/A=框架层)、零 token 验证阶梯与金丝雀发布流程见 myAKShare `docs/operations/20260915_RD-Agent容器迭代与发布SOP.md`。
 
 **读取某轮的因子评价结果**(trace 在卷里,需 docker cp 或在容器内读):
 `<log_run>/Loop_N/running/cb factor eval result/*/*.pkl` → pandas DataFrame pickle(含 IC_mean/ICIR/max_abs_corr/is_redundant)。
