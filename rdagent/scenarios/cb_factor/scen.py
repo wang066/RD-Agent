@@ -164,7 +164,12 @@ class CBFactorScenario(Scenario):
             except OSError:
                 tfiles = []
             trial_names = sorted(f.stem for f in tfiles)
-        trial_sig = (len(trial_names), len(str(trial_names)))
+        if getattr(CB_FACTOR_SETTING, "scen_v2", False):
+            # batch-5: the legacy trial signature (count + str length) missed
+            # same-count name swaps; hash the names instead.
+            trial_sig = (len(trial_names), hashlib.md5("\n".join(trial_names).encode()).hexdigest()[:10])
+        else:
+            trial_sig = (len(trial_names), len(str(trial_names)))
 
         sig = (wh_sig, trial_sig)
         if self._semantic_map_cache is not None and self._semantic_map_sig == sig:
@@ -208,32 +213,94 @@ class CBFactorScenario(Scenario):
             "economic logic (from the builder docstrings). Do NOT duplicate any of these IDEAS,",
             "not just the names - a new factor must capture a genuinely different signal:",
         ]
+        scen_v2 = getattr(CB_FACTOR_SETTING, "scen_v2", False)
+        section_stats: list[tuple[str, int, int]] = []  # (section, declared, shown)
+        if scen_v2:
+            shown_wh = sum(min(len(g), 60) for g in themed.values()) + min(len(ungrouped), 60)
+            lines.append(
+                f"Coverage: showing {shown_wh} of {len(names)} warehouse factors; the other "
+                f"{len(names) - shown_wh} are omitted by the 60-per-section cap but still exist - "
+                "do NOT treat absence from this list as evidence an idea is new."
+            )
         for theme, _keys in _THEME_RULES:
             group = themed.get(theme)
             if not group:
                 continue
-            lines.append(f"\n## {theme} ({len(group)})")
-            for n in group[:60]:  # cap each theme to keep the prompt bounded
+            shown = group[:60]  # cap each theme to keep the prompt bounded
+            section_stats.append((theme, len(group), len(shown)))
+            if scen_v2 and len(group) > len(shown):
+                lines.append(f"\n## {theme} - showing {len(shown)} of {len(group)}")
+            else:
+                lines.append(f"\n## {theme} ({len(group)})")
+            for n in shown:
                 lines.append(f"- {n}" + (f" -- {desc[n]}" if n in desc else ""))
         if ungrouped:
-            lines.append(f"\n## Other ({len(ungrouped)})")
-            for n in ungrouped[:60]:
+            shown = ungrouped[:60]
+            section_stats.append(("Other", len(ungrouped), len(shown)))
+            if scen_v2 and len(ungrouped) > len(shown):
+                lines.append(f"\n## Other - showing {len(shown)} of {len(ungrouped)}")
+            else:
+                lines.append(f"\n## Other ({len(ungrouped)})")
+            for n in shown:
                 lines.append(f"- {n}" + (f" -- {desc[n]}" if n in desc else ""))
         if trial_names:
+            tshown = trial_names[:60]
+            section_stats.append(("Trial candidates", len(trial_names), len(tshown)))
             lines.append(
                 f"\n## Trial candidates ({len(trial_names)}) - PASSED the mining screen but "
                 "NOT host-validated; runnable implementations, not proven increments:"
             )
-            for n in trial_names[:60]:
+            for n in tshown:
                 lines.append(f"- {n} [candidate, pending host validation]")
 
         self._semantic_map_cache = "\n".join(lines)
         self._semantic_map_sig = sig
+        self._log_catalog_coverage(names, section_stats, trial_names, len(desc), scen_v2)
         logger.info(
             f"Semantic factor map built: {len(names)} factors (+{len(trial_names)} trial), "
             f"{len(desc)} with descriptions"
         )
         return self._semantic_map_cache
+
+    @staticmethod
+    def _log_catalog_coverage(
+        names: list[str],
+        section_stats: list[tuple[str, int, int]],
+        trial_names: list[str],
+        desc_count: int,
+        scen_v2: bool,
+    ) -> None:
+        """Append one coverage snapshot per catalog REBUILD (not gated by scen_v2).
+
+        Makes the silent per-section [:60] truncation auditable per inventory
+        change: what the proposal stage could actually see vs what exists
+        (feeds the hidden-neighbor audit; never breaks prompting on failure)."""
+        import json
+        import socket
+        import time
+
+        try:
+            from rdagent.scenarios.cb_factor.conf import CB_FACTOR_SETTING
+
+            root = Path(CB_FACTOR_SETTING.shared_cache_root)
+            root.mkdir(parents=True, exist_ok=True)
+            shown_wh = sum(s for (n, _d, s) in section_stats if n != "Trial candidates")
+            rec = {
+                "ts": round(time.time(), 3),
+                "host": socket.gethostname(),
+                "warehouse_total": len(names),
+                "warehouse_shown": shown_wh,
+                "warehouse_omitted": len(names) - shown_wh,
+                "sections": {n: {"declared": d, "shown": s} for (n, d, s) in section_stats},
+                "trial_total": len(trial_names),
+                "trial_shown": min(len(trial_names), 60),
+                "desc_covered": desc_count,
+                "scen_v2": scen_v2,
+            }
+            with (root / "catalog_coverage.jsonl").open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except Exception as e:  # noqa: BLE001 - observability must never break prompting
+            logger.warning(f"catalog_coverage.jsonl append failed: {e}")
 
     @property
     def performance_digest(self) -> str:
@@ -309,6 +376,10 @@ The evaluator that will judge your factor:
     def get_scenario_all_desc(
         self, task: Task | None = None, filtered_tag: str | None = None, simple_background: bool | None = None
     ) -> str:
+        from rdagent.scenarios.cb_factor.conf import CB_FACTOR_SETTING
+
+        if getattr(CB_FACTOR_SETTING, "scen_v2", False) and (filtered_tag or "").lower() == "feature":
+            return self._feature_view_desc(task)
         report_context = self._report_context or "(No external report context configured.)"
         return f"""Background of the scenario:
 {self.background}
@@ -345,3 +416,64 @@ Translate report claims into one testable factor hypothesis at a time. Reported 
 static classifications, and unavailable fields are priors to audit, not facts to copy into
 the factor or the evaluation.
 """
+
+    def _feature_view_desc(self, task: Task | None = None) -> str:
+        """scen_v2 "feature" view for coding/repair/eval prompts (batch-5).
+
+        Those stages need the data contract (fields, profile, interface,
+        output format, simulator) and the mechanical constraints (dead axes,
+        diversity gates), but not the idea-level context - the semantic
+        factor catalog (~8k tokens), the historical IC digest and the
+        external report context. Novelty is enforced numerically after
+        execution; a one-line inventory summary keeps the coder aware the
+        warehouse is large."""
+        return f"""Background of the scenario:
+{self.background}
+
+Domain knowledge you must use (CB mechanics, valuation, microstructure, lifecycle):
+{self._domain}
+The source data you can use:
+{self.get_source_data_desc(task)}
+
+Real data profile (units and scales of the actual fields - use these numbers):
+{self.data_profile}
+The interface you should follow to write the runnable code:
+{self.interface}
+The output of your code should be in the format:
+{self.output_format}
+The evaluator that will judge your factor:
+{self.simulator}
+DEAD economic axes (independently falsified; proposing them in any
+parameterization WILL be rejected - choose a different economic driver):
+{self._dead_axes}
+Construction diversity gates (mechanically enforced; same mold + same
+rhythm = rejected; vary the economics, not the mold):
+{self._diversity_rules}
+{self._inventory_summary()}
+
+This is an implementation/evaluation task: write and judge CODE against the data
+contract above. Novelty against the existing warehouse is screened numerically
+(cross-sectional correlation) after execution, not through this prompt.
+"""
+
+    @staticmethod
+    def _inventory_summary() -> str:
+        """One-line warehouse/trial inventory for the feature view (scen_v2)."""
+        from rdagent.scenarios.cb_factor.conf import CB_FACTOR_SETTING
+
+        warehouse = Path(CB_FACTOR_SETTING.factor_warehouse_path)
+        try:
+            n_wh = len(list(warehouse.glob("*.parquet")))
+        except OSError:
+            n_wh = 0
+        n_tr = 0
+        if getattr(CB_FACTOR_SETTING, "use_trial_output", False):
+            try:
+                n_tr = len(list(Path(CB_FACTOR_SETTING.trial_output_root).glob("*.parquet")))
+            except OSError:
+                n_tr = 0
+        return (
+            f"Existing factor inventory: {n_wh} warehouse factors and {n_tr} trial candidates. "
+            "Name/idea-level dedup happens at the hypothesis stage; a numeric cross-sectional "
+            "correlation screen runs after execution."
+        )

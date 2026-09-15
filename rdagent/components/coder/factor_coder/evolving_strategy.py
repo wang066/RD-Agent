@@ -33,7 +33,9 @@ class FactorMultiProcessEvolvingStrategy(MultiProcessEvolvingStrategy):
         queried_similar_error_knowledge_to_render: list,
     ) -> str:
         error_summary_system_prompt = T(".prompts:evolving_strategy_error_summary_v2_system").r(
-            scenario=self.scen.get_scenario_all_desc(target_task),
+            # "feature": error fixing needs the coding contract, not the idea-level
+            # scenario blocks (cb scen_v2 honors the tag; other scenarios already do).
+            scenario=self.scen.get_scenario_all_desc(target_task, filtered_tag="feature"),
             factor_information_str=target_task.get_task_information(),
             code_and_feedback=queried_former_failed_knowledge_to_render[-1].get_implementation_and_feedback_str(),
         )

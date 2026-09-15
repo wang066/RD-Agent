@@ -43,15 +43,16 @@ HOST_STEPS = [
             "coder.py", "experiment.py", "loop.py", "seeded_loop.py",
             "engine_check.py", "_smoke_test.py",
             "_shared_cache.py", "_heavy_slots.py", "_output_contract.py",
-            "_prompt_budget.py",
+            "_prompt_budget.py", "_prompt_cost_audit.py",
             "_acceptance_batch4.py", "_acceptance_batch4_v2.py",
-            "_smoke_test_review_fixes.py",
+            "_smoke_test_review_fixes.py", "_smoke_test_scen_v2.py",
         )
     ]),
     ("batch1-unit", [sys.executable, str(HERE / "_smoke_test_batch1.py")]),
     ("batch2-unit", [sys.executable, str(HERE / "_smoke_test_batch2.py")]),
     ("batch3-unit", [sys.executable, str(HERE / "_smoke_test_batch3.py")]),
     ("review-fixes-unit", [sys.executable, str(HERE / "_smoke_test_review_fixes.py")]),
+    ("batch5-unit", [sys.executable, str(HERE / "_smoke_test_scen_v2.py")]),
     ("batch1-stress", [sys.executable, str(HERE / "_stress_test_batch1.py")]),
 ]
 

@@ -139,6 +139,20 @@ class CBFactorSettings(BasePropSetting):
     """0 = legacy (model-provided factor list); 1 = strictly one factor per
     round (rollout value)."""
 
+    # --- 2026-09-15 batch-5 (semantic catalog: truncation disclosure +
+    # stage isolation), master switch default OFF; live workers keep the
+    # legacy full-catalog-everywhere prompts until rollout (runbook section 7).
+    scen_v2: bool = False
+    """Honor filtered_tag in get_scenario_all_desc: the "feature" view used by
+    coding/repair/eval prompts keeps the data contract (fields, profile,
+    interface, output format, simulator, dead axes, diversity gates) plus a
+    one-line inventory summary, and drops the idea-level blocks (semantic
+    factor catalog, performance digest, report context). hypothesis/spec
+    keep the full view. Also discloses per-section "showing k of N" catalog
+    truncation (the [:60] caps themselves are unchanged) and switches the
+    trial cache signature to a name hash. catalog_coverage.jsonl
+    observability under shared_cache_root is NOT gated by this flag."""
+
     # --- 2026-09-12 batch-4 (speed: cheap gates first), default OFF
     dedup_first: bool = False
     """Run the redundancy check BEFORE the IC-eval subprocess: a redundant
