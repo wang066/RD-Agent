@@ -88,7 +88,7 @@ docker compose run --rm rdagent rdagent health_check --no-check-docker --no-chec
 1. **正交化增量 IC**:评价标准从"裸 IC"升级为"对现有强因子回归后的残差 IC"(runner._evaluate_factor 里加一步:新因子值对 top20 现有因子截面回归取残差,再算 IC)。让循环专挖现有体系解释不了的收益。
 2. **推理档分层**:`LITELLM_CHAT_MODEL_MAP` 按 tag 路由——评估器/假设生成用 `gpt-5.6-luna(high)`,仅代码生成保 max,再省 1-2 分钟/轮。
 3. **并行轮**:compose 加 `RD_AGENT_MAX_PARALLEL=2`,吞吐翻倍。
-4. **会话续跑语义**:`loop.py <log_path> --loop_n N` 的恢复行为没完全吃透(恢复后 loop 计数归零);要续历史用 checkpoint 里的 trace,或直接读上一 run 的反馈写进 seeded_loop.py 的 seed。
+4. **会话续跑语义**:~~未实现~~ **已实现(2026-09-15)**:worker 命令加 `--resume latest` 即自动加载本 worker log 卷最新 session pickle 续跑(loop 编号接续、`trace.hist` 保留、`--loop_n N`=再跑 N 轮、加载失败自动回退全新启动;续跑时剪枝已完成 loop 的 `loop_prev_out` 控内存)。详见 `rdagent/scenarios/cb_factor/CHANGES_20260915.md` 与 `_resume.py`。原坑:`run()` 把 loop_idx 归零且 kickoff 对历史 loop 也扣 `loop_n` 预算,已由 `_resume.translate_loop_n` 修正。
 5. **成本统计**:litellm 不认识 luna(max) 模型名,COST 一直 nan;可在 litellm 本地价格表补一条。
 
 ## 8. 联系与依赖

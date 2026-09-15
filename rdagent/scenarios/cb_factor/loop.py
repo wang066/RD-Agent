@@ -117,6 +117,7 @@ def main(
     data_snapshot_path: Optional[str] = None,
     factor_warehouse_path: Optional[str] = None,
     factor_output_path: Optional[str] = None,
+    resume: Optional[str] = None,
     **kwargs,
 ):
     """
@@ -125,6 +126,15 @@ def main(
     Continue a previous session:
     .. code-block:: python
         dotenv run -- python rdagent/scenarios/cb_factor/loop.py $LOG_PATH/__session__/1/0_propose --step_n 1
+
+    Resume the newest session of THIS worker's log volume and run N MORE
+    loops (loop numbering continues, trace.hist is preserved, a failed load
+    falls back to a fresh session):
+    .. code-block:: python
+        dotenv run -- python rdagent/scenarios/cb_factor/loop.py --loop_n 20 --resume latest
+
+    With ``path`` or ``resume``, ``loop_n`` counts NEW loops: in-flight
+    loops from the resumed session finish without consuming the budget.
     """
     config_overrides = {
         "CB_FACTOR_REPORT_CONTEXT_PATH": report_context_path,
@@ -145,10 +155,40 @@ def main(
 
     _start_stall_watchdog()
 
-    if path is None:
+    from rdagent.scenarios.cb_factor import _resume
+
+    extra_loops = loop_n
+    target: Optional[str] = None
+    if path is not None:
+        target = path
+    elif resume == "latest":
+        found = _resume.find_latest_session()
+        if found is None:
+            logger.info("Resume requested but no previous session found under log/; starting fresh.")
+        else:
+            target = str(found)
+    elif resume:
+        target = resume
+
+    loop: CBFactorRDLoop | None = None
+    if target is not None:
+        try:
+            loop = CBFactorRDLoop.load(target, checkout=checkout)
+            _resume.sanitize_resumed_loop(loop)
+            n_recorded = max(loop.step_idx.keys(), default=-1) + 1
+            logger.info(
+                f"Resumed session from {target}: {n_recorded} loops recorded, "
+                f"trace.hist={len(loop.trace.hist)}"
+            )
+            if extra_loops is not None:
+                loop_n = _resume.translate_loop_n(loop, extra_loops)
+        except Exception as e:  # noqa: BLE001 - never block the worker wrapper
+            logger.warning(
+                f"Resume from {target} failed ({type(e).__name__}: {e!s:.200s}); starting a fresh session."
+            )
+            loop = None
+    if loop is None:
         loop = CBFactorRDLoop(CB_PROP_SETTING())
-    else:
-        loop = CBFactorRDLoop.load(path, checkout=checkout)
     asyncio.run(loop.run(step_n=step_n, loop_n=loop_n, all_duration=all_duration))
 
 

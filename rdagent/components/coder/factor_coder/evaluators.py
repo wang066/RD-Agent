@@ -37,7 +37,21 @@ class FactorEvaluatorForCoder(CoSTEEREvaluator):
         **kwargs,
     ) -> FactorSingleFeedback:
         if implementation is None:
-            return None
+            # A task can be left unimplemented when the evolving strategy
+            # skips it (e.g. recorded as failed too many times in the queried
+            # knowledge). Returning None instead crashes the framework's
+            # CoSTEERMultiFeedback.__bool__, which does not guard None
+            # entries; mirror the "failed too many times" feedback below so
+            # the coding round ends as a normal negative feedback.
+            return FactorSingleFeedback(
+                execution_feedback="No implementation was produced for this task (skipped by the evolving strategy).",
+                value_generated_flag=False,
+                code_feedback="No implementation, skip code evaluation.",
+                value_feedback="No implementation, skip value evaluation.",
+                final_decision=False,
+                final_feedback="No implementation was produced for this task.",
+                final_decision_based_on_gt=False,
+            )
 
         target_task_information = target_task.get_task_information()
         if (
