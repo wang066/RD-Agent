@@ -15,6 +15,11 @@ each CLI process owns one import-time trace dir):
   resume_path <p> <n>  main(path=<pickle>, loop_n=n)  (mid-loop resume case)
   corrupt              plant a corrupt newest pickle; resume must fall back
                        to a fresh session and complete (exit 0)
+  legacy_pickle <p>    legacy-session migration: copy pickle <p>, strip the
+                       combo-digest scenario fields, re-pickle OUTSIDE log/,
+                       reload with CBFactorRDLoop.load(checkout=False);
+                       fields must be backfilled and the scenario prompt
+                       build must work (2026-09-16 old-pickle regression)
   all                  run every phase and assert on disk state
 """
 
@@ -147,6 +152,56 @@ def phase_corrupt() -> None:
     print(f"CORRUPT FALLBACK OK -> fresh session {fresh_dir}", flush=True)
 
 
+def phase_legacy_pickle(p: str) -> None:
+    """A session pickled by pre-combo-digest code lacks three CBFactorScenario
+    fields; unpickling must backfill them instead of crashing later in
+    get_scenario_all_desc/combo_digest (worker crash-restart loop). The object
+    is copied out of a real session pickle, stripped, re-pickled OUTSIDE log/
+    (resume discovery must never see the mutant; the source pickle file itself
+    is never modified) and reloaded end to end."""
+    import pickle
+
+    from rdagent.scenarios.cb_factor.loop import CBFactorRDLoop
+
+    src = Path(p)
+    assert src.is_file(), f"source pickle missing: {src}"
+    orig = _load_readonly(src)
+    orig_loops = set(orig.loop_trace)
+    orig_hist = _hist_sig(orig.trace.hist)
+    assert orig_loops, "source session must have recorded loops"
+
+    scen = orig.trace.scen
+    fields = ("_combo_digest_cache", "_combo_digest_sig", "_combo_digest_instruction")
+    present = [a for a in fields if hasattr(scen, a)]
+    assert len(present) == 3, f"expected 3 combo-digest fields on the scenario, found {present}"
+    for a in fields:
+        delattr(scen, a)
+
+    mutant = Path("legacy_migrate") / "legacy_session.pickle"
+    mutant.parent.mkdir(exist_ok=True)
+    with mutant.open("wb") as f:
+        pickle.dump(orig, f)
+
+    loop = CBFactorRDLoop.load(str(mutant), checkout=False)
+    migrated = loop.trace.scen
+    assert set(loop.loop_trace) == orig_loops, f"loop numbering lost: {set(loop.loop_trace)}"
+    assert _hist_sig(loop.trace.hist) == orig_hist, "trace.hist changed across migration"
+    assert migrated._combo_digest_cache is None, "_combo_digest_cache must backfill to None"
+    assert migrated._combo_digest_sig is None, "_combo_digest_sig must backfill to None"
+    assert isinstance(migrated._combo_digest_instruction, str) and migrated._combo_digest_instruction, (
+        "_combo_digest_instruction must be backfilled from prompts.yaml"
+    )
+    # the real prompt-build path must not raise AttributeError on legacy state
+    desc = migrated.get_scenario_all_desc()
+    assert migrated._combo_digest_instruction in desc
+    assert "Combo digest" in desc
+    print(
+        f"LEGACY PICKLE MIGRATION OK -> loops={sorted(orig_loops)} hist={len(orig_hist)} "
+        f"instruction_chars={len(migrated._combo_digest_instruction)}",
+        flush=True,
+    )
+
+
 def _sh(*args: str) -> str:
     r = subprocess.run([sys.executable, __file__, *args], capture_output=True, text=True, timeout=600)
     if r.returncode != 0:
@@ -208,7 +263,15 @@ def phase_all() -> None:
     _sh("corrupt")
     print("D corrupt fallback OK", flush=True)
 
-    print("ALL RESUME SMOKE ASSERTIONS PASSED", flush=True)
+    # --- E: legacy (pre-combo-digest) pickle migration ------------------
+    newest = sorted(
+        (Path(run_dir) / "__session__").glob("*/*_*"),
+        key=lambda f: (int(f.parent.name), int(f.name.split("_")[0])),
+    )[-1]
+    _sh("legacy_pickle", str(newest))
+    print("E legacy pickle migration OK", flush=True)
+
+    print("ALL RESUME SMOKE ASSERTIONS PASSED (fresh/resume_latest/mid-loop/corrupt/legacy_pickle)", flush=True)
 
 
 if __name__ == "__main__":
@@ -221,6 +284,8 @@ if __name__ == "__main__":
         phase_resume_path(sys.argv[2], int(sys.argv[3]))
     elif mode == "corrupt":
         phase_corrupt()
+    elif mode == "legacy_pickle":
+        phase_legacy_pickle(sys.argv[2])
     elif mode == "all":
         phase_all()
     else:
