@@ -494,8 +494,17 @@ The evaluator that will judge your factor:
 
         if getattr(CB_FACTOR_SETTING, "scen_v2", False) and (filtered_tag or "").lower() == "feature":
             return self._feature_view_desc(task)
+        # queue mode header (2026-09-20): the pre-registered queue block leads
+        # the scenario so the coder knows the queue's output semantics and
+        # success criteria before anything else (framework §1)
+        _queue = str(getattr(CB_FACTOR_SETTING, "queue", "legacy"))
+        _qhead = ""
+        if _queue == "defensive":
+            _qhead = T(".prompts:cb_factor_queue_defensive").r() + "\n\n"
+        elif _queue == "terms":
+            _qhead = T(".prompts:cb_factor_queue_terms").r() + "\n\n"
         report_context = self._report_context or "(No external report context configured.)"
-        return f"""Background of the scenario:
+        return f"""{_qhead}Background of the scenario:
 {self.background}
 
 Domain knowledge you must use (CB mechanics, valuation, microstructure, lifecycle):

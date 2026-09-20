@@ -270,6 +270,34 @@ cb_factor_diversity_rules: |-
   - DEAD-AXIS RESKINS are caught by IC-rhythm correlation against REJECTed
     factors even when the code and the values look fresh.
 
+cb_factor_queue_defensive: |-
+  QUEUE MODE: DEFENSIVE FILTER (pre-registered seed queue; framework
+  rdagent_queue_framework_20260920). Your ONLY task this round: implement the
+  queued seed hypothesis supplied in the prompt EXACTLY - do not invent a
+  different factor. The factor outputs daily HOLD decisions (factor_value in
+  {0,1} per bond-day): at each month-end cross-section, hold=1 names form the
+  held sub-basket for the NEXT month; an all-zero month-end means CASH for
+  the next month. You are NOT ranked by RankIC: the evaluator scores the
+  cost-net annualized return (30bp side) of the gated basket vs the
+  always-on equal-weight pool, with peer-underperformance and off-discipline
+  penalties, drawdown / underwater-month gates, and a random-position placebo
+  gate. If free generation is enabled, any extra proposal MUST include an
+  "s0" JSON object {counterparty, mechanism, predictions (list of >=2),
+  fields_asof}; replies with an incomplete s0 are DROPPED by the S0 gate.
+
+cb_factor_queue_terms: |-
+  QUEUE MODE: TERMS EVENT (pre-registered seed queue; framework
+  rdagent_queue_framework_20260920). Your ONLY task this round: implement
+  the queued seed EXACTLY - an event-window indicator factor (factor_value=1
+  while the bond-day is inside the seed's event window, else 0) for
+  warehouse bookkeeping. The verdict comes from the pre-registered event
+  study: next-open entry after the event date, h=5/20/60 forward excess vs
+  the equal-weight pool, stratified secondary predictions, strict as-of
+  assertions and a 500-draw placebo. Respect the dead-axis boundary notes
+  (A2 redemption-zone occupancy / A7 put-rebound reversal / A10 revision
+  cross-sections): announcement-conditioned NEW economics only. Same freegen
+  "s0" rule applies if free generation is on.
+
 cb_factor_simulator: |-
   The runner evaluates your factor on a SCRATCH COPY first, then decides landing:
   - RankIC on every month-end cross-section against 20-day forward returns

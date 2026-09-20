@@ -120,14 +120,96 @@ class CBFactorHypothesisGen(FactorHypothesisGen):
         }
         return context_dict, True
 
+    def _seeded_hypothesis(self, trace: Trace, queue: str) -> Hypothesis:
+        """Pre-registered queue mode (2026-09-20): the hypothesis comes from
+        the frozen seed table (S0 four-element gate embedded per seed); the
+        LLM only translates the seed into factor code downstream. Seed
+        consumption is tracked by name-level landing checks - a seed whose
+        factor_name already exists (warehouse/trial/rejected) is consumed, so
+        the queue drains naturally and re-runs stay idempotent."""
+        from pathlib import Path
+
+        from rdagent.core.exception import FactorEmptyError
+        from rdagent.scenarios.cb_factor._queue_eval import load_seeds
+
+        from rdagent.scenarios.cb_factor.conf import CB_FACTOR_SETTING as s
+
+        seeds = [
+            x for x in load_seeds()
+            if x.get("queue") == queue and x.get("status") == "registered"
+        ]
+        if not seeds:
+            raise FactorEmptyError(f"queue '{queue}' has no registered seeds")
+        taken_dirs = [
+            Path(s.factor_warehouse_path),
+            Path(s.factor_output_path or s.factor_warehouse_path),
+            Path(s.rejected_output_path),
+        ]
+        for seed in seeds:
+            name = seed["factor_name"]
+            if any((d / (name + ".parquet")).exists() for d in taken_dirs):
+                continue
+            s0 = seed["s0"]
+            hyp = (
+                f"[QUEUE_SEED:{seed['seed_id']}] {seed['hypothesis']}\n"
+                f"S0-1 counterparty: {s0['counterparty']}\n"
+                f"S0-2 mechanism: {s0['mechanism']}\n"
+                f"S0-3 falsifiable predictions: {'; '.join(s0['predictions'])}\n"
+                f"S0-4 field as-of: {s0['fields_asof']}\n"
+                f"construction spec: {seed['construction']}\n"
+                f"citation: {seed['citation']}"
+            )
+            logger.info(f"queue '{queue}' serving seed {seed['seed_id']} -> {name}")
+            return Hypothesis(hypothesis=hyp, reason=seed["construction"],
+                              concise_reason=seed["hypothesis"])
+        raise FactorEmptyError(
+            f"queue '{queue}' exhausted: every registered seed already landed"
+        )
+
+    @staticmethod
+    def _s0_gate_freegen(d: dict) -> None:
+        """Free-generation sideline S0 gate: the reply must carry a complete
+        's0' object {counterparty, mechanism, predictions>=2, fields_asof};
+        incomplete replies are DROPPED (logged) - the smoke G1 audit reads
+        these drops. Framework §3/§5."""
+        from rdagent.core.exception import FactorEmptyError
+
+        s0 = d.get("s0")
+        ok = (
+            isinstance(s0, dict)
+            and all(s0.get(k) for k in ("counterparty", "mechanism", "fields_asof"))
+            and isinstance(s0.get("predictions"), list)
+            and len(s0["predictions"]) >= 2
+        )
+        if not ok:
+            logger.info(
+                "FREEGEN_S0_REJECT (dropped, incomplete four-element s0): "
+                + str(d.get("hypothesis"))[:160]
+            )
+            raise FactorEmptyError(
+                "freegen hypothesis dropped by the S0 gate "
+                "(missing/incomplete s0: counterparty/mechanism/predictions>=2/fields_asof)"
+            )
+
     def gen(self, trace: Trace, plan=None) -> Hypothesis:
         """batch-3 + 2026-09-13: budget measures the FINAL request (system +
         rendered user prompt, blob embedded exactly once via the _v2 template),
         with one corrective JSON retry whose prompt is re-measured."""
         from rdagent.scenarios.cb_factor.conf import CB_FACTOR_SETTING as s
 
+        _queue = str(getattr(s, "queue", "legacy"))
+        if _queue != "legacy" and not getattr(s, "freegen_enabled", False):
+            return self._seeded_hypothesis(trace, _queue)
         if not getattr(s, "prompt_v2", False):
-            return super().gen(trace, plan)
+            if _queue != "legacy":
+                # never bypass the v2 path in queue mode: the base gen() uses
+                # its own convert_response and would skip the S0 gate
+                logger.warning(
+                    "queue mode with freegen requires prompt_v2; forcing the v2 "
+                    "path so the S0 gate is not bypassed"
+                )
+            else:
+                return super().gen(trace, plan)
         context_dict, json_flag = self.prepare_context(trace)
         system_prompt = T("components.proposal.prompts:hypothesis_gen.system_prompt").r(
             targets=self.targets,
@@ -174,6 +256,18 @@ class CBFactorHypothesisGen(FactorHypothesisGen):
 
     def convert_response(self, response: str) -> Hypothesis:
         d = json.loads(response)
+        from rdagent.scenarios.cb_factor.conf import CB_FACTOR_SETTING as s
+
+        if str(getattr(s, "queue", "legacy")) != "legacy":
+            # free-generation sideline: enforce the S0 four-element gate on the
+            # raw dict (seeded hypotheses carry their S0 in the hypothesis text)
+            self._s0_gate_freegen(d)
+            s0 = d.get("s0") or {}
+            d["reason"] = str(d.get("reason") or "") + (
+                f" | S0: counterparty={s0.get('counterparty')}; "
+                f"mechanism={s0.get('mechanism')}; "
+                f"predictions={s0.get('predictions')}; asof={s0.get('fields_asof')}"
+            )
         return Hypothesis(
             hypothesis=d.get("hypothesis"),
             reason=d.get("reason"),
@@ -361,6 +455,24 @@ class CBFactorHypothesis2Experiment(FactorHypothesis2Experiment):
                 "spec response parsed to zero factor specs (unusable shape); "
                 f"response head: {response[:200]!r}"
             )
+        # queue mode (2026-09-20): force the seed's factor_name onto the task
+        # so the name-level landing check doubles as seed consumption
+        # accounting (a landed seed is never re-served by _seeded_hypothesis)
+        from rdagent.scenarios.cb_factor.conf import CB_FACTOR_SETTING as _qs
+
+        if str(getattr(_qs, "queue", "legacy")) != "legacy":
+            import re as _re0
+
+            m = _re0.search(r"\[QUEUE_SEED:([A-Z]+-\d+)\]", str(hypothesis))
+            if m:
+                from rdagent.scenarios.cb_factor._queue_eval import load_seeds as _ls
+
+                seed_names = {x["seed_id"]: x["factor_name"] for x in _ls()}
+                forced = seed_names.get(m.group(1))
+                if forced:
+                    for t in tasks:
+                        t.factor_name = forced
+                    logger.info(f"queue seed {m.group(1)} forces factor_name={forced}")
         # Name-level dedup: drop factors whose name already exists in the
         # warehouse, the accepted trial output, or the rejected quarantine
         # (2026-09-05: quarantined names are blocked so the loop cannot

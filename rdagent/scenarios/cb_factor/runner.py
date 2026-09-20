@@ -634,13 +634,22 @@ print("OK", len(out))
         # BEFORE the expensive IC eval: they are not factors at all.
         from rdagent.scenarios.cb_factor import engine_check as ec
 
-        pseudo_wide = ec.pseudo_wide_section(
-            matrix,
-            abs_nunique=self.setting.pseudo_wide_abs_nunique,
-            ratio=self.setting.pseudo_wide_ratio,
-            month_frac=self.setting.pseudo_wide_month_frac,
-            min_evolution=self.setting.pseudo_wide_min_evolution,
-            abs_frac=self.setting.pseudo_wide_abs_frac,
+        # queue mode (2026-09-20): defensive hold-gates and terms event-window
+        # indicators are time-series constructions by declared seed semantics;
+        # the pseudo-wide gate tests cross-sectional breadth and would misfire.
+        # Pre-registered queue framework §1 (queue seeds carry the declaration).
+        _queue_mode = str(getattr(self.setting, "queue", "legacy")) != "legacy"
+        pseudo_wide = (
+            {"flag": False, "skipped": "queue_mode"}
+            if _queue_mode
+            else ec.pseudo_wide_section(
+                matrix,
+                abs_nunique=self.setting.pseudo_wide_abs_nunique,
+                ratio=self.setting.pseudo_wide_ratio,
+                month_frac=self.setting.pseudo_wide_month_frac,
+                min_evolution=self.setting.pseudo_wide_min_evolution,
+                abs_frac=self.setting.pseudo_wide_abs_frac,
+            )
         )
         if pseudo_wide.get("flag"):
             rejected_dir = Path(self.setting.rejected_output_path)
@@ -1010,6 +1019,25 @@ row = dict(summary)
 row.update(tier1_fields)
 row.update(no_summary)
 row.update(tier1_no_fields)
+# pre-registered queue evaluation (2026-09-20): defensive hold-gate /
+# terms event-study metrics ride alongside the IC block. Queue factors are
+# NOT ranked by IC; the landing screen reads these fields instead.
+_queue = "{self.setting.queue}"
+if _queue != "legacy":
+    try:
+        import importlib.util as _ilu
+        from pathlib import Path as _P
+        _spec = _ilu.spec_from_file_location(
+            "cb_queue_eval", str(_P(r"{Path(__file__).resolve().parent}") / "_queue_eval.py"))
+        _qe = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_qe)
+        _qm = _qe.evaluate(_queue, r"{self.setting.myakshare_path}", "{factor_name}", matrix)
+        if isinstance(_qm, dict):
+            for _k, _v in _qm.items():
+                if isinstance(_v, (int, float, str, bool)) or _v is None:
+                    row[_k] = _v
+    except Exception as _qe_err:
+        row["queue_error"] = "{{}}: {{}}".format(type(_qe_err).__name__, _qe_err)
 # P5: ship the monthly IC series out of the eval subprocess (rounded floats;
 # NaN -> null) - the dead-axis rhythm check and the 2D engine-cap rule both
 # consume it.
@@ -1183,8 +1211,24 @@ print(json.dumps(row, default=str))
         # 3. mining-side candidate initial screen (NOT a research verdict;
         #    the host validation-side survive gate stays unchanged).
         if _v2 and veto is None:
-            screen = self._candidate_screen(metrics, matrix)
-            metrics["screen"] = screen
+            if _queue_mode:
+                # queue factors land on the pre-registered queue gates, not
+                # the IC-direction screen (framework §1; e.g. a defensive
+                # hold-gate has no expected residual-IC sign to match).
+                promoted = metrics.get("promoted_diag")
+                screen = {
+                    "pass": bool(promoted),
+                    "failed": (
+                        None if promoted else (
+                            metrics.get("queue_error")
+                            or "queue gates not met (see gates.*/T_G*/D_G* fields)"
+                        )
+                    ),
+                }
+                metrics["screen"] = screen
+            else:
+                screen = self._candidate_screen(metrics, matrix)
+                metrics["screen"] = screen
             if not screen["pass"]:
                 veto = (
                     "SCREEN_FAIL (mining-side initial screen; diagnostic, not a "

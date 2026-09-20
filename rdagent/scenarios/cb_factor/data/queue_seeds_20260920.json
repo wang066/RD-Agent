@@ -1,0 +1,159 @@
+{
+  "version": "20260920",
+  "framework": "myAKShare docs/strategy_research/rdagent_queue_framework_20260920.md",
+  "note": "预注册队列种子(总纲§5格式)。消费记账=因子名落库查重(proposal 名字级强制 seeds factor_name)。status: registered/consumed/retired/deferred。freegen 副线另计,不入此表。",
+  "seeds": [
+    {
+      "seed_id": "DEF-1",
+      "factor_name": "def_divergence_gate",
+      "queue": "defensive",
+      "hypothesis": "分歧标记篮子占比防守门:高换手且价格滞涨券的池占比升(20日窗)时下月空仓,否则持有全池",
+      "s0": {
+        "counterparty": "尾部追涨散户(接力盘);防守方=篮子持有人",
+        "mechanism": "分歧=顶部特征:主力出货靠散户接力的阶段篮子脆弱。游资五问分歧标记 h20 +79bp(t=15.9)的篮子级转译",
+        "predictions": [
+          "占比 top 四分位月的前向池回撤深于中位月",
+          "门减仓月集中于池回撤段而非随机分布(placebo 应显著)"
+        ],
+        "fields_asof": "turnover_rate/close/amount 全为量价,T 日可得;无滞后字段"
+      },
+      "construction": "每日计算 divergence_score(ts)=rank(turnover_rate 20日均值)高 且 rank(20日价格涨幅)低(前20%换手×后50%涨幅=滞涨)。月末截面:divergent 券占比 > 该截面 96 月分布的 75 分位 → 下月 hold=0(全池广播),否则 hold=1。输出每日 (trade_date, ts_code, hold∈{0,1}) 三列,评价在月末采样。",
+      "citation": "支撑:cb_youguz_target_selection_20260828 分歧标记轴;排除:A6(输入为分布形状且押横截面反转者死,本卡为篮子级时序门)",
+      "status": "registered",
+      "eval_config": {"kind": "defensive"}
+    },
+    {
+      "seed_id": "DEF-2",
+      "factor_name": "def_fr_density_gate",
+      "queue": "defensive",
+      "hypothesis": "强赎公告窗密度门:处于强赎公告生效窗(fr_notice_open=1)的券池占比升时下月空仓",
+      "s0": {
+        "counterparty": "转股供给承接方(被动接转股抛压的持有人)",
+        "mechanism": "公告强赎→强制转股窗口→转股供给潮压低篮子。华福六状态 2024 强赎潮年短久期惩罚同向;gplearn 门空仓躲 2021Q4-2022",
+        "predictions": [
+          "密度 top 四分位月池前向收益低于中位月",
+          "门效果集中于 2023-2025 强赎潮段"
+        ],
+        "fields_asof": "fr_notice_open/fr_days_since_notice 为事件旗标,announcement T+1(快照 v2 审计:602 行交叉零矛盾+118017.SH PIT 翻转复核)"
+      },
+      "construction": "月末截面 density=mean(fr_notice_open)。density > 全历史月末分布 75 分位 → 下月 hold=0,否则 hold=1。输出每日 hold 三列,月末采样。",
+      "citation": "支撑:cb_hf_sixstate_rotation_repro_202603(2024 惩罚)、cb_gplearn_decay_gate_20260903;排除:A2(不做 premium 分带×触发区占用横截面)",
+      "status": "registered",
+      "eval_config": {"kind": "defensive"}
+    },
+    {
+      "seed_id": "DEF-3",
+      "factor_name": "def_credit_stress_gate",
+      "queue": "defensive",
+      "hypothesis": "信用压力门:credit_spread 池中位数升至 252 日 80 分位以上,或 rating_dyn 序数恶化(rating_dyn 变大=评级降)的券占比 >10% 时下月空仓",
+      "s0": {
+        "counterparty": "信用错配持有人(固收+产品强平线)",
+        "mechanism": "信用压力段转债与正股流动性螺旋(2024 信用恐慌判例);信用利差走阔与评级下调密度=领先压力 gauge",
+        "predictions": [
+          "压力分位高位月池前向回撤深于中位",
+          "效果集中于 2021Q4 与 2024 段"
+        ],
+        "fields_asof": "rating_dyn 动态评级 T+1;credit_spread=中债曲线滞后一日(快照 v2)"
+      },
+      "construction": "月末截面 spread_med=median(credit_spread);z252=spread_med 在过去 252 日滚动分位;downgrade_frac=mean(rating_dyn 比上月末升高)。z252>0.8 或 downgrade_frac>0.10 → 下月 hold=0。输出每日 hold 三列。",
+      "citation": "支撑:2024 信用事件判例(cb_dazzling/微盘 2024-02);排除:无",
+      "status": "registered",
+      "eval_config": {"kind": "defensive"}
+    },
+    {
+      "seed_id": "DEF-4",
+      "factor_name": "def_bond_floor_filter",
+      "queue": "defensive",
+      "hypothesis": "债底保护过滤:持有自建纯债溢价率低(债底厚)的一半券,市场水下段少跌",
+      "s0": {
+        "counterparty": "追凸性溢价的投机者(高溢价薄债底券持有者)",
+        "mechanism": "债底厚=下行有锚(纯债价值托底),信用压力段跌不动。兴业估值曲线债底折现判例的同池截面版",
+        "predictions": [
+          "纯债溢价率低组水下月超额>0",
+          "2018/2021-2022/2024 段不劣于池"
+        ],
+        "fields_asof": "ytm_rt(AD 面板 T 日)/coupon_sched(条款静态)/maturity_redeem_price(静态)/close(T 日),快照 v2"
+      },
+      "construction": "自建 PV=sum(剩余 coupon_sched 步票息)+maturity_redeem_price,按 r=max(ytm_rt,0)/100 逐年贴现;pure_bond_premium=close/PV−1。月末截面 hold=1 当 pure_bond_premium < 截面中位(债底厚一半),否则 0。输出每日 hold 三列(子篮=hold=1 券,空仓月=无)。",
+      "citation": "支撑:cb_xingye_premium_curve(纯债溢价率过滤);排除:A9(不做期限/波动溢价横截面排序,仅水下段防御读数)",
+      "status": "registered",
+      "eval_config": {"kind": "defensive"}
+    },
+    {
+      "seed_id": "DEF-5",
+      "factor_name": "def_high_prem_gate",
+      "queue": "defensive",
+      "hypothesis": "低溢价池防守门:篮子内 premium_rt≥50% 的券占比升(75分位)时下月空仓(妖债尾部规避)",
+      "s0": {
+        "counterparty": "妖券彩票参与者",
+        "mechanism": "高溢价脱离平价=纯情绪定价,尾部风险集中;低溢价池 h10 +61bp(t=11.5)全窗 PASS 的防守面",
+        "predictions": [
+          "高溢价占比 top 四分位月前向回撤深于中位",
+          "2022 妖券潮/2024-02 段门减仓"
+        ],
+        "fields_asof": "premium_rt 量价 T 日"
+      },
+      "construction": "月末截面 frac=mean(premium_rt>=50)。frac > 全历史月末分布 75 分位 → 下月 hold=0。输出每日 hold 三列。",
+      "citation": "支撑:cb_youguz(低溢价池全窗 PASS);排除:A1/A6(不做彩票/形状横截面因子)",
+      "status": "registered",
+      "eval_config": {"kind": "defensive"}
+    },
+    {
+      "seed_id": "TERM-1",
+      "factor_name": "term_nocall_reprice",
+      "queue": "terms",
+      "hypothesis": "公告不强赎承诺重定价:fr_days_since_nocall 事件(公告生效日)后债性价值重估,事件窗正超额",
+      "s0": {
+        "counterparty": "高估赎回即时性的交易者(过早押强赎)",
+        "mechanism": "新鲜不赎承诺延长期权生命,溢价结构重估(prompt DATA ANCHORS 点名线索)",
+        "predictions": [
+          "事件后 h20 净超额为正",
+          "低价/债性段(<110)效应强于高价段(>130)"
+        ],
+        "fields_asof": "fr_days_since_nocall 事件旗标 announcement T+1,事件日=days_since==0"
+      },
+      "construction": "事件=fr_days_since_nocall==0 的 (ts,date)。因子输出=事件持有窗指示(fr_days_since_nocall∈[0,20] 为 1,其余 0),供仓库留档;主评价走事件研究(_queue_eval 直接调 terms_eval)。",
+      "citation": "排除声明:A2 横截面触发占用不做,本卡是公告后事件窗",
+      "status": "registered",
+      "eval_config": {"kind": "terms", "flag": "nocall", "direction": "+", "stratify": {"price_band": {"<110": "+", ">130": "-"}}}
+    },
+    {
+      "seed_id": "TERM-2",
+      "factor_name": "term_put_pressure",
+      "queue": "terms",
+      "hypothesis": "回售压力→发行人必须行动:put 申报窗开启且深 OTM 且短剩余期限的事件持有(博弈段 60 日正超额)",
+      "s0": {
+        "counterparty": "拖延的发行人 vs 有议价权持有人",
+        "mechanism": "回售条款绑定后发行人必须下修或还钱,条款价值向持有人转移(schema 注记 issuer-must-act)",
+        "predictions": [
+          "进入回售压力态后 h60 净超额为正",
+          "效应集中于有下修空间的低纯债溢价子样本"
+        ],
+        "fields_asof": "put_days_since 旗标 announcement T+1;conv_value/year_left/close 量价 T 日"
+      },
+      "construction": "事件=put_days_since==0 且事件日 conv_value<70 且 year_left<2(回售压力态进入)。因子输出=事件窗指示,主评价走事件研究。",
+      "citation": "排除声明:A7 put-rebound 短窗反转不做,押 60 日博弈段;A10 下修横截面不做",
+      "status": "registered",
+      "eval_config": {"kind": "terms", "flag": "put", "direction": "+", "events_filter": {"conv_value_lt": 70.0, "year_left_lt": 2.0}, "stratify": {"maturity_band": {"short": "+"}}}
+    },
+    {
+      "seed_id": "TERM-3",
+      "factor_name": "term_maturity_compress",
+      "queue": "terms",
+      "hypothesis": "到期临近赎回压力:首次进入 year_left<1.5 且纯债溢价高(70分位以上)的券,后 60 日负超额(溢价压缩)",
+      "s0": {
+        "counterparty": "拖到最后的溢价持有者",
+        "mechanism": "到期前溢价必须归零(强赎/到期二选一),end-game 时点主导末年收益(微结构§4 判例)",
+        "predictions": [
+          "末段高溢价组 h60 超额为负",
+          "低溢价组不受损(压缩只罚溢价)"
+        ],
+        "fields_asof": "year_left 静态条款;ytm_rt/coupon_sched/maturity_redeem_price 快照 v2;close T 日"
+      },
+      "construction": "事件=每券首次满足 year_left<1.5 且当日自建 pure_bond_premium>截面 70 分位(state_entry 型,非旗标)。因子输出=事件窗指示,主评价走事件研究(分层:高溢价组 vs 低溢价组)。",
+      "citation": "排除声明:A9 期限/波动溢价横截面排序不做,本卡是到期事件窗负超额规避读数",
+      "status": "registered",
+      "eval_config": {"kind": "terms", "direction": "-", "state_entry": {"year_left_lt": 1.5, "pbp_pctile_min": 0.7}, "stratify": {"pbp_band": {"high": "-", "low": "+"}}}
+    }
+  ]
+}

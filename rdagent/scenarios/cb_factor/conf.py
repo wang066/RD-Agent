@@ -33,6 +33,20 @@ class CBFactorSettings(BasePropSetting):
     """Path to an immutable combo digest/summary under the myAKShare tree."""
     combo_digest_max_chars: int = 12000
     """Maximum combo digest characters included in prompts."""
+
+    # ---- pre-registered queue mode (2026-09-20, rdagent_queue_framework) ----
+    queue: str = "legacy"
+    """legacy = free LLM generation (12-batch historical mode). defensive | terms =
+    pre-registered queue mode: hypotheses come from the frozen seed table
+    (S0 mechanism gate built in), free generation is off unless freegen_enabled.
+    Per-worker .env injection: CB_FACTOR_QUEUE=defensive."""
+    freegen_enabled: bool = False
+    """In queue mode, allow the LLM free-generation sideline (forced S0
+    four-element gate in proposal.convert_response; misses are dropped and
+    logged for the smoke G1 audit)."""
+    queue_seeds_path: str = str(
+        Path(__file__).resolve().parent / "data" / "queue_seeds_20260920.json"
+    )
     workspace_root: str = "git_ignore_folder/cb_factor_workspaces"
     # fast local caches (volume-backed) so hot rounds avoid 9p reads
     local_snapshot_path: str = "git_ignore_folder/cb_snapshot_v2.parquet"
