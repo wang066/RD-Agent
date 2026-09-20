@@ -44,6 +44,27 @@ class LiteLLMSettings(LLMSettings):
 LITELLM_SETTINGS = LiteLLMSettings()
 ACC_COST = 0.0
 
+_SENSITIVE_SETTING_KEYS = {
+    "openai_api_key",
+    "chat_openai_api_key",
+    "embedding_openai_api_key",
+    "chat_azure_deepseek_key",
+    "llama2_70b_endpoint_key",
+    "llama3_70b_endpoint_key",
+    "phi2_endpoint_key",
+    "phi3_4k_endpoint_key",
+    "phi3_128k_endpoint_key",
+}
+
+
+def _redacted_settings(settings: LLMSettings) -> dict[str, Any]:
+    """Return settings safe for logs without changing the live configuration."""
+    values = settings.model_dump()
+    for key in _SENSITIVE_SETTING_KEYS:
+        if values.get(key):
+            values[key] = "<redacted>"
+    return values
+
 
 class LiteLLMAPIBackend(APIBackend):
     """LiteLLM implementation of APIBackend interface"""
@@ -52,8 +73,9 @@ class LiteLLMAPIBackend(APIBackend):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         if not self.__class__._has_logged_settings:
-            logger.info(f"{LITELLM_SETTINGS}")
-            logger.log_object(LITELLM_SETTINGS.model_dump(), tag="LITELLM_SETTINGS")
+            safe_settings = _redacted_settings(LITELLM_SETTINGS)
+            logger.info(f"{safe_settings}")
+            logger.log_object(safe_settings, tag="LITELLM_SETTINGS")
             self.__class__._has_logged_settings = True
         super().__init__(*args, **kwargs)
 
@@ -79,9 +101,19 @@ class LiteLLMAPIBackend(APIBackend):
                 f"{LogColors.MAGENTA}Creating embedding{LogColors.END} for: {input_content_list}",
                 tag="debug_litellm_emb",
             )
+        # Allow a dedicated embedding endpoint/key (e.g. chat via a local proxy,
+        # embeddings via the official provider API). Without this, litellm would
+        # send embeddings to the chat endpoint's base URL, which usually has no
+        # /v1/embeddings route.
+        embedding_kwargs = {}
+        if LITELLM_SETTINGS.embedding_openai_api_key:
+            embedding_kwargs["api_key"] = LITELLM_SETTINGS.embedding_openai_api_key
+        if LITELLM_SETTINGS.embedding_openai_base_url:
+            embedding_kwargs["api_base"] = LITELLM_SETTINGS.embedding_openai_base_url
         response = embedding(
             model=model_name,
             input=input_content_list,
+            **embedding_kwargs,
         )
         response_list = [data["embedding"] for data in response.data]
         return response_list
@@ -90,7 +122,7 @@ class LiteLLMAPIBackend(APIBackend):
         model: str
         temperature: float
         max_tokens: int | None
-        reasoning_effort: Literal["low", "medium", "high"] | None
+        reasoning_effort: Literal["low", "medium", "high", "max"] | None
 
     def get_complete_kwargs(self) -> CompleteKwargs:
         """
@@ -112,8 +144,8 @@ class LiteLLMAPIBackend(APIBackend):
                     if "max_tokens" in mc:
                         max_tokens = int(mc["max_tokens"])
                     if "reasoning_effort" in mc:
-                        if mc["reasoning_effort"] in ["low", "medium", "high"]:
-                            reasoning_effort = cast(Literal["low", "medium", "high"], mc["reasoning_effort"])
+                        if mc["reasoning_effort"] in ["low", "medium", "high", "max"]:
+                            reasoning_effort = cast(Literal["low", "medium", "high", "max"], mc["reasoning_effort"])
                         else:
                             reasoning_effort = None
                     break

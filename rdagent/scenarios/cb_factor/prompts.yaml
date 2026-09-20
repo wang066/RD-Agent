@@ -248,6 +248,13 @@ factor_hypothesis_output_format: |-
     "concise_knowledge": "..."
   }
 
+cb_factor_combo_digest_instruction: |-
+  Optional combo digest (read-only advisory context): it describes a frozen factor
+  combination and training/validation residual gaps. It is NOT an evaluation gate,
+  production signal, SOTA baseline, or permission to change weights or members.
+  Any proposed factor must still pass the existing factor_lab S0-S6 gates and must
+  demonstrate incremental information outside the frozen combination.
+
 factor_hypothesis_specification: |-
   Propose ONE hypothesis for the next factor experiment.
   - Base it on: prior feedback in the trace, CB market mechanics, and data availability.

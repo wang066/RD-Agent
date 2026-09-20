@@ -33,6 +33,7 @@ from rdagent.app.qlib_rd_loop.quant import main as fin_quant
 from rdagent.app.utils.health_check import health_check
 from rdagent.app.utils.info import collect_info
 from rdagent.log.mle_summary import grade_summary as grade_summary
+from rdagent.scenarios.cb_factor.loop import main as cb_factor
 
 app = typer.Typer()
 
@@ -120,6 +121,34 @@ def fin_factor_report_cli(
     checkout: CheckoutOption = True,
 ):
     fin_factor_report(report_folder=report_folder, path=path, all_duration=all_duration, checkout=checkout)
+
+
+@app.command(name="cb_factor")
+def cb_factor_cli(
+    path: Optional[str] = None,
+    step_n: Optional[int] = None,
+    loop_n: Optional[int] = None,
+    all_duration: Optional[str] = None,
+    report_context_path: Optional[str] = None,
+    myakshare_path: Optional[str] = None,
+    data_snapshot_path: Optional[str] = None,
+    factor_warehouse_path: Optional[str] = None,
+    factor_output_path: Optional[str] = None,
+    checkout: CheckoutOption = True,
+):
+    """Run the myAKShare convertible-bond factor loop, optionally with report context."""
+    cb_factor(
+        path=path,
+        step_n=step_n,
+        loop_n=loop_n,
+        all_duration=all_duration,
+        report_context_path=report_context_path,
+        myakshare_path=myakshare_path,
+        data_snapshot_path=data_snapshot_path,
+        factor_warehouse_path=factor_warehouse_path,
+        factor_output_path=factor_output_path,
+        checkout=checkout,
+    )
 
 
 @app.command(name="general_model")

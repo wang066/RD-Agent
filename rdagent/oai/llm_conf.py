@@ -15,7 +15,7 @@ class LLMSettings(ExtendedBaseSettings):
     chat_model: str = "gpt-4-turbo"
     embedding_model: str = "text-embedding-3-small"
 
-    reasoning_effort: Literal["low", "medium", "high"] | None = None
+    reasoning_effort: Literal["low", "medium", "high", "max"] | None = None
     enable_response_schema: bool = True
     # Whether to enable response_schema in chat models. may not work for models that do not support it.
 

@@ -22,6 +22,12 @@ class CBFactorSettings(BasePropSetting):
 
     report_context_max_chars: int = 16000
     """Maximum report-context characters included in an LLM prompt."""
+    combo_digest_enabled: bool = False
+    """Optional read-only combo context; never affects runner decisions."""
+    combo_digest_path: str | None = None
+    """Path to an immutable combo digest/summary under the myAKShare tree."""
+    combo_digest_max_chars: int = 12000
+    """Maximum combo digest characters included in prompts."""
     workspace_root: str = "git_ignore_folder/cb_factor_workspaces"
     # fast local caches (volume-backed) so hot rounds avoid 9p reads
     local_snapshot_path: str = "git_ignore_folder/cb_snapshot.parquet"
