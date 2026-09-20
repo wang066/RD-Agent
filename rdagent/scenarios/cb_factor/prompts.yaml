@@ -44,13 +44,15 @@ cb_factor_data_fields: |-
     last revise_obs_days trading days; typical 85/30/15, varies per bond)
   - CB event timeline (all PIT: a flag is visible only from the first trading day
     AFTER the announcement; day counts are trading days on the bond's own calendar):
-    fr_notice_open (1 while a forced-redemption notice is in force - from notice
-    announcement T+1 until the stop-conversion date; else 0),
-    fr_days_since_notice (trading days since the latest redemption NOTICE, NaN if
-    none yet), fr_days_since_nocall (trading days since the latest "will NOT
-    redeem" 公告不强赎 announcement; ~0-20 is a fresh commitment),
-    revise_days_since (trading days since the latest TRUE downward revision 下修;
-    routine ex-rights adjustments are excluded - only price cuts >=5% count),
+    fr_notice_open (1 while a FORMAL forced-redemption notice is in force - from
+    notice announcement T+1 until the stop-conversion date; else 0. Preliminary
+    trigger-warning notices 公告提示强赎 without a declared redemption date are
+    NOT included), fr_days_since_notice (trading days since the latest FORMAL
+    redemption notice, NaN if none yet), fr_days_since_nocall (trading days since
+    the latest "will NOT redeem" 公告不强赎 announcement; ~0-20 is a fresh
+    commitment), revise_days_since (trading days since the latest TRUE downward
+    revision 下修; routine ex-rights adjustments are excluded by a >=5% price-cut
+    rule - when in doubt verify against a step drop in effective_conv_price),
     revise_count (number of downward revisions so far, 0 = never revised),
     put_days_since (trading days since the latest put-back application window
     opened; NaN before the bond ever enters a put period)
