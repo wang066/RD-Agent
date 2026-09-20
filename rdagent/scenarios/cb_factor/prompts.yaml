@@ -1,7 +1,10 @@
 # Convertible-bond factor scenario for myAKShare.
 #
-# Data access in prompts mirrors what the runner actually provides:
-# the raw frame comes from myAKShare's cb market view (JSL-first policy).
+# Data access in prompts mirrors what the runner actually provides: the base
+# frame comes from myAKShare's cb market view; schema v2 (2026-09-20) merges
+# the AD daily panel (ytm, revision clause terms, coupon schedule), the PIT
+# event timeline warehouse, the dynamic rating table and chinabond credit
+# curves into the snapshot.
 cb_factor_background: |-
   You are a quantitative researcher focusing on the China convertible bond (CB, 可转债) market.
   The CB market has ~500 listed instruments, each combining a corporate bond with an equity
@@ -20,14 +23,42 @@ cb_factor_data_fields: |-
     100 = par), volume, amount, pct_chg (CB daily % change), turnover_rate
   - CB valuation: premium_rt (conversion premium rate %), conv_value (conversion value
     / parity = 100 * stk_close / effective_conv_price; ~100 means at-the-money),
-    year_left (years to maturity, computed from maturity_date; NaN after maturity)
+    year_left (years to maturity, computed from maturity_date; NaN after maturity),
+    ytm_rt (YTM to maturity in %, ~99% coverage; negative for premium bonds -
+    winsorize before use)
+  - CB credit: rating (issuer rating at issuance, str, PIT-safe), rating_dyn (daily
+    ordinal rating, 1=AAA 2=AA+ 3=AA 4=AA- 5=A+ 6=A 7=A-, 8+=below A- (rare);
+    visible from the trading day AFTER each change), credit_spread (ytm_rt minus
+    the chinabond same-rating same-tenor credit curve yield interpolated at
+    year_left, in percentage points, curve strictly lagged one day; the CB's
+    embedded equity option makes it negative for premium bonds, so use it as a
+    RELATIVE cross-sectional credit gauge, not an absolute yield level)
   - CB supply/terms: remain_size (remaining outstanding in YUAN, e.g. 3.6e8 = 3.6亿),
-    issue_size (YUAN), rating (issuer rating at issuance, str, PIT-safe)
-    NOTE: ytm and fund_share are NOT available in this data - do not reference them.
+    issue_size (YUAN), coupon_sched (yearly step-up coupon schedule, clean comma
+    string, e.g. '0.3,0.5,0.8,1.0,1.3,1.8' in % per year since issuance), coupon_freq
+    (interest frequency, 'Y1' = annual), maturity_redeem_price (redemption price at
+    maturity incl. final coupon/compensation, e.g. 108 = 108 yuan per 100 par),
+    revise_trigger_pct / revise_obs_days / revise_req_days (revision-clause 下修
+    trigger terms: the issuer MAY propose a downward conversion-price revision when
+    stk_close < revise_trigger_pct% of conv_price on at least revise_req_days of the
+    last revise_obs_days trading days; typical 85/30/15, varies per bond)
+  - CB event timeline (all PIT: a flag is visible only from the first trading day
+    AFTER the announcement; day counts are trading days on the bond's own calendar):
+    fr_notice_open (1 while a forced-redemption notice is in force - from notice
+    announcement T+1 until the stop-conversion date; else 0),
+    fr_days_since_notice (trading days since the latest redemption NOTICE, NaN if
+    none yet), fr_days_since_nocall (trading days since the latest "will NOT
+    redeem" 公告不强赎 announcement; ~0-20 is a fresh commitment),
+    revise_days_since (trading days since the latest TRUE downward revision 下修;
+    routine ex-rights adjustments are excluded - only price cuts >=5% count),
+    revise_count (number of downward revisions so far, 0 = never revised),
+    put_days_since (trading days since the latest put-back application window
+    opened; NaN before the bond ever enters a put period)
   - Conversion: conv_price (static conversion price), effective_conv_price (accounts for
     downward revision 下修 / ex-rights; conversion value = stk_close / effective_conv_price * 100)
   - Underlying stock: stk_close, stk_open, stk_high, stk_low, stk_pct_chg, stk_vol,
     stk_amount, stk_pe_ttm, stk_pb, stk_circ_mv, stk_total_mv
+  - Volatility: ad_vol_rate (AD's annualized underlying-stock volatility estimate, %)
   - PIT fundamentals (REAL announcements, NOT price ratios - 2026-09-06): quarterly
     financial indicators of the underlying stock, each value visible only from the
     first trading day AFTER its announcement date (strict ann_date T+1, then
@@ -38,7 +69,11 @@ cb_factor_data_fields: |-
     reconstruct "fundamentals" from price ratios (close/pb etc.) - those are
     momentum in disguise and are on the dead-axis list.
   Data range: 2018-01 to 2026-02, daily, ~970 bonds, 685k rows.
-  NaNs are real (new bonds, missing valuations) - the factor must tolerate them.
+  NaNs are real (new bonds, missing valuations, events not yet occurred) - the
+  factor must tolerate them.
+  NOTE: fund_share (fund holdings) is NOT available - do not reference it.
+  Bond-floor cash flows are NOT precomputed: build the pure-bond PV yourself from
+  coupon_sched + maturity_redeem_price + year_left (see DATA ANCHORS).
 
 cb_factor_interface: |-
   Write a complete Python module with EXACTLY this structure:
@@ -153,6 +188,29 @@ cb_factor_domain_knowledge: |-
   - Crowded classics (double low, raw momentum, raw volatility) have decayed; alpha
     now lives in conditioning, nonlinearity, interaction terms and lifecycle timing.
 
+  6) DATA ANCHORS (schema v2, 2026-09-20 - every mechanism above now has fields):
+  - Bond floor 债底 / pure-bond premium: self-build the PV = remaining coupon_sched
+    steps + maturity_redeem_price, discounted at ytm_rt (own credit) or at the
+    rating-matched curve (ytm_rt - credit_spread); pure-bond premium = close/floor-1.
+    Negative ytm_rt can appear (premium bonds) - clamp the discount rate > 0.
+  - Forced redemption 强赎: trigger progress is computable from prices (market
+    standard: stk_close >= 130% of effective_conv_price on 15 of the last 30 trading
+    days; per-bond clauses vary). The announcement leg uses the PIT event flags:
+    fr_notice_open (in-force window: premium must collapse toward zero),
+    fr_days_since_notice, fr_days_since_nocall (fresh no-call commitment reprices
+    the redemption option).
+  - Revision 下修: exact trigger progress from revise_trigger_pct / revise_obs_days /
+    revise_req_days vs stk_close/conv_price; the event leg uses revise_days_since /
+    revise_count. The revision game concentrates where put pressure binds:
+    put_days_since defined + small year_left + deep OTM.
+  - Put-back 回售: put_days_since marks the put regime; combined with deep OTM
+    (conv_value well below 70) it identifies issuer-must-act states.
+  - Credit: credit_spread (relative gauge), rating_dyn migrations (8+ = sub-A-).
+  - These fields are NEW relative to all five validation batches: the dead-axis
+    verdicts below were reached WITHOUT them. They do not override a verdict -
+    a dead axis stays dead unless the new fields change the economics, not just
+    the measurement of the same axis.
+
 cb_factor_dead_axes: |-
   DEAD economic axes - independent five-batch validation verdicts (224 mined
   factors, 2026-09-04..06). Proposing any of these axes again, in any
@@ -163,7 +221,12 @@ cb_factor_dead_axes: |-
     "dispersion/participation of residual returns" re-skin.
   - Redemption-trigger uncertainty (zone occupancy x premium proximity):
     formally rejected 2026-09-06 - ten known exposures explain ~90% of its IC;
-    next-open spread indistinguishable from zero. Do NOT rebuild it.
+    next-open spread indistinguishable from zero. Do NOT rebuild it. Boundary
+    note (2026-09-20, schema v2): the PIT event flags (fr_notice_open,
+    fr_days_since_notice, fr_days_since_nocall) and exact trigger-day counting
+    are NEW inputs and may power announcement-conditioned economics - but any
+    construction whose cross-section still reduces to premium bands x trigger
+    zone occupancy is the SAME dead axis with better plumbing.
   - Conversion supply / absorption / float scarcity shocks (overhang vs ADV,
     float supply medians): clones of conversion_value / size exposures.
   - Price-implied "fundamentals" (log(close/pb), close/pe book proxies):
@@ -180,7 +243,9 @@ cb_factor_dead_axes: |-
     MECHANICALLY (monthly-IC rhythm check against the dead-axis reference
     set). Renaming the statistic does not change the axis.
   - Put-zone / put-rebound event-conditioned reversal (all window/gate
-    variants): event samples too thin, OOS flip.
+    variants): event samples too thin, OOS flip. put_days_since may condition
+    OTHER economics (issuer-must-act revision pressure), not a revival of this
+    reversal axis.
   - Capture-asymmetry reversal (up/down capture gaps, ATM-gated variants):
     the strongest-looking variant (t=5.11, above the 224-factor noise ceiling)
     still collapsed out-of-sample.

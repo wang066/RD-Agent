@@ -107,6 +107,7 @@ class CBFactorRunner:
         return {
             "start_date": self.setting.start_date,
             "end_date": self.setting.end_date,
+            "schema": int(getattr(self.setting, "snapshot_schema_version", 1)),
             "cb_daily_fp": str(fp),
         }
 
@@ -161,12 +162,15 @@ import pandas as pd
 sys.path.insert(0, r'{self.setting.myakshare_path}')
 from data_layer.warehouse.factors.base import CBFactorBuilder
 
-# Full field list: CB view + stock daily + stock daily basic (valuation).
+# Full field list: CB view + stock daily + stock daily basic (valuation)
+# + mechanism fields (schema v2, 2026-09-20): AD panel (ytm_rt, revision
+# clause terms, coupon schedule, AD vol), PIT event flags, dynamic rating,
+# chinabond credit_spread - see the merge block in load_cb_factor_base_frame.
 # Field notes: volume/turnover_rate are pulled under their registered view
 # names (vol/turnover_rt) and renamed; issue_size/rating come from cb_basic
 # (rating = issue_rating, known at issuance, PIT-safe); pre_close is derived.
 # conv_value / year_left are computed below (the view columns are empty
-# placeholders); ytm and fund_share are NOT available and must not be used.
+# placeholders). fund_share is NOT available and must not be used.
 CB_FIELDS = ['close', 'open', 'high', 'low', 'pct_chg', 'vol', 'amount',
              'turnover_rt', 'premium_rt', 'remain_size']
 STOCK_EXTRA = ['pct_chg', 'vol', 'amount', 'high', 'low', 'open']
@@ -179,7 +183,7 @@ class _BaseFrameLoader(CBFactorBuilder):
     def load_cb_factor_base_frame(self):
         df_cb = self.load_cb_daily(columns=CB_FIELDS)
         # registered view names -> snapshot/prompt field names
-        df_cb = df_cb.rename(columns={'vol': 'volume', 'turnover_rt': 'turnover_rate'})
+        df_cb = df_cb.rename(columns={{'vol': 'volume', 'turnover_rt': 'turnover_rate'}})
         df_basic = self.load_cb_basic()
         stock_codes = df_basic['stk_code'].dropna().unique().tolist()
         df_stock = self.load_stock_daily(stock_codes, extra_columns=STOCK_EXTRA)
@@ -226,7 +230,7 @@ class _BaseFrameLoader(CBFactorBuilder):
                       'issue_size', 'issue_rating']],
             on='ts_code', how='left')
         # issue_rating (at issuance) is PIT-safe; newest_rating would leak today's rating.
-        df = df.rename(columns={'issue_rating': 'rating'})
+        df = df.rename(columns={{'issue_rating': 'rating'}})
         # a few cb_basic rows carry issue_size=0, which cannot be a real issuance size
         df['issue_size'] = df['issue_size'].where(df['issue_size'] > 0)
         del df_basic
@@ -265,9 +269,201 @@ class _BaseFrameLoader(CBFactorBuilder):
             if long_df is None or long_df.empty:
                 continue
             df = df.merge(
-                long_df.rename(columns={'factor_value': col}),
+                long_df.rename(columns={{'factor_value': col}}),
                 on=['ts_code', 'trade_date'], how='left')
             df[col] = df.groupby('ts_code')[col].ffill()
+
+        # ---- CB mechanism fields (schema v2, 2026-09-20). Four merged sources
+        # from myAKShare, all PIT-safe: (a) AD daily panel - ytm_rt + revision
+        # clause terms + coupon schedule (price-derived or static terms, safe at
+        # close); (b) events warehouse resolved.parquet - announcement T+1 via
+        # available_date; (c) dynamic rating long table - shifted one trading
+        # day (unknown intraday availability -> conservative T+1); (d) chinabond
+        # credit curves - latest curve STRICTLY before trade_date (curves publish
+        # end-of-day). NOTE: no try/except on purpose - a missing source must
+        # fail the build loudly, not silently degrade the snapshot.
+        import glob as _glob
+        import json as _json
+        import re as _re
+        import numpy as np
+        _ad_cols = ['ytm_rt', 'trigger_ratio', 'observation_days', 'required_days',
+                    'coupon_text', 'interest_frequency', 'expired_redemption_price',
+                    'volatility_rate']
+        _parts = []
+        for _f in sorted(_glob.glob('data_storage/warehouse/amazingdata_cb/daily/year=*')):
+            _parts.append(pd.read_parquet(_f, columns=['ts_code', 'trade_date'] + _ad_cols))
+        _ad = pd.concat(_parts, ignore_index=True).rename(columns=dict(
+            trigger_ratio='revise_trigger_pct', observation_days='revise_obs_days',
+            required_days='revise_req_days', interest_frequency='coupon_freq',
+            expired_redemption_price='maturity_redeem_price',
+            volatility_rate='ad_vol_rate'))
+        del _parts
+        def _parse_coupon(_t):
+            if not isinstance(_t, str):
+                return None
+            _nums = _re.findall(r'([0-9]+(?:[.][0-9]+)?)[ 	]*%', _t)
+            return ','.join(_nums) if len(_nums) >= 2 else None
+        _ad['coupon_sched'] = _ad['coupon_text'].map(_parse_coupon)
+        _ad = _ad.drop(columns=['coupon_text']).sort_values(['ts_code', 'trade_date'])
+        df = df.merge(_ad, on=['ts_code', 'trade_date'], how='left')
+        del _ad
+
+        _ev = pd.read_parquet(
+            'data_storage/warehouse/amazingdata_cb/events/resolved.parquet')
+        _ev = _ev[_ev.quality_level == 'HIGH'].copy()
+        _ev['avail'] = pd.to_numeric(_ev['available_date'], errors='coerce')
+        _fr = _ev[_ev.event_family == 'FORCED_REDEMPTION']
+        _notice = _fr[_fr.event_stage == 'NOTICE'].dropna(subset=['avail']).copy()
+        _notice['end'] = pd.to_numeric(_notice['effective_date'], errors='coerce')
+        _end_na = _notice['end'].isna()
+        _notice.loc[_end_na, 'end'] = pd.to_numeric(
+            _notice.loc[_end_na, 'action_deadline'], errors='coerce')
+        _notice = _notice.dropna(subset=['end'])
+        def _is_nocall(_p):
+            try:
+                _d = _json.loads(_p)
+            except Exception:
+                return False
+            return any(isinstance(_v, str) and '不强赎' in _v for _v in _d.values())
+        _nocall = _fr[_fr.event_stage == 'DECISION'].dropna(subset=['avail']).copy()
+        _nocall = _nocall[_nocall['raw_payload_json'].map(_is_nocall)]
+        _cpc = _ev[_ev.event_family == 'CONVERSION_PRICE_CHANGE'].dropna(
+            subset=['avail']).copy()
+        def _convp(_p):
+            try:
+                return _json.loads(_p).get('CONV_PRICE')
+            except Exception:
+                return None
+        _cpc['newp'] = _cpc['raw_payload_json'].map(_convp)
+        _cpc = _cpc.sort_values(['ts_code', 'event_date'])
+        _cpc['ratio'] = _cpc['newp'] / _cpc.groupby('ts_code')['newp'].shift(1)
+        # CONVERSION_PRICE_CHANGE also carries routine ex-rights adjustments
+        # (dividends/splits, ratio ~0.99); a true downward revision cuts >=5%.
+        _cpc = _cpc[_cpc['ratio'] < 0.95]
+        _put = _ev[(_ev.event_family == 'PUT') & (_ev.event_stage == 'APPLICATION_OPEN')].dropna(
+            subset=['avail'])
+
+        df = df.sort_values(['ts_code', 'trade_date']).reset_index(drop=True)
+        _n = len(df)
+        _dates = df['trade_date'].values.astype(np.int64)
+        _fr_open = np.zeros(_n, dtype=np.int8)
+        _d_notice = np.full(_n, np.nan)
+        _d_nocall = np.full(_n, np.nan)
+        _d_revise = np.full(_n, np.nan)
+        _rev_cnt = np.zeros(_n, dtype=np.int32)
+        _d_put = np.full(_n, np.nan)
+        _eb = dict()
+        for _nm, _g in (('notice', _notice), ('nocall', _nocall),
+                        ('cpc', _cpc), ('put', _put)):
+            _m = dict()
+            for _k, _gg in _g.groupby('ts_code'):
+                _m[_k] = np.sort(_gg['avail'].astype(np.int64).values)
+            _eb[_nm] = _m
+        _ne = dict()
+        for _k, _gg in _notice.groupby('ts_code'):
+            _ne[_k] = list(zip(_gg['avail'].astype(np.int64).values,
+                               _gg['end'].astype(np.int64).values))
+        _start = 0
+        for _code, _size in df.groupby('ts_code', sort=False).size().items():
+            _cal = _dates[_start:_start + _size]
+            for _nm in _eb:
+                if _code not in _eb[_nm]:
+                    continue
+                _evd = _eb[_nm][_code]
+                _pos_ev = np.searchsorted(_cal, _evd, side='left')
+                _last = np.searchsorted(_evd, _cal, side='right') - 1
+                _has = _last >= 0
+                _days = np.full(_size, np.nan)
+                _days[_has] = np.arange(_size)[_has] - _pos_ev[_last[_has]]
+                if _nm == 'notice':
+                    _d_notice[_start:_start + _size] = _days
+                elif _nm == 'nocall':
+                    _d_nocall[_start:_start + _size] = _days
+                elif _nm == 'cpc':
+                    _d_revise[_start:_start + _size] = _days
+                    _rev_cnt[_start:_start + _size] = _last + 1
+                else:
+                    _d_put[_start:_start + _size] = _days
+            if _code in _ne:
+                for _a, _e2 in _ne[_code]:
+                    _lo = np.searchsorted(_cal, _a, side='left')
+                    _hi = np.searchsorted(_cal, _e2, side='right')
+                    if _lo < _hi:
+                        _fr_open[_start + _lo:_start + _hi] = 1
+            _start += _size
+        df['fr_notice_open'] = _fr_open
+        df['fr_days_since_notice'] = _d_notice
+        df['fr_days_since_nocall'] = _d_nocall
+        df['revise_days_since'] = _d_revise
+        df['revise_count'] = _rev_cnt
+        df['put_days_since'] = _d_put
+        del _ev, _fr, _notice, _nocall, _cpc, _put
+
+        _rat = pd.read_parquet('data_storage/warehouse/cb_misc_sources/rating.parquet')
+        _rat = _rat[(_rat['trade_date'] >= int(df['trade_date'].min()))
+                    & (_rat['trade_date'] <= int(df['trade_date'].max()))]
+        _rat = _rat.sort_values(['ts_code', 'trade_date'])
+        _rat['rating_dyn'] = _rat.groupby('ts_code')['factor_value'].shift(1)
+        df = df.merge(_rat[['ts_code', 'trade_date', 'rating_dyn']],
+                      on=['ts_code', 'trade_date'], how='left')
+        del _rat
+
+        _cf = _glob.glob(
+            'data_storage/sources/chinabond/credit_curve_raw/*/**/*.parquet',
+            recursive=True)
+        _cv = pd.concat([pd.read_parquet(_f, columns=['work_time', 'tenor_years',
+                                                      'syl_pct', 'rating'])
+                         for _f in _cf], ignore_index=True)
+        _cv['cd'] = pd.to_numeric(
+            _cv['work_time'].astype(str).str.replace('-', ''),
+            errors='coerce').astype('Int64')
+        _cv = _cv.dropna(subset=['cd'])
+        _cv['cd'] = _cv['cd'].astype(np.int64)
+        _grid = dict()
+        _cdays = dict()
+        for _r, _g in _cv.groupby('rating'):
+            _g = _g.sort_values('cd')
+            _cdays[_r] = np.sort(_g['cd'].unique())
+            _m = dict()
+            for _d2, _gg in _g.groupby('cd'):
+                _gg = _gg.sort_values('tenor_years')
+                _m[_d2] = (_gg['tenor_years'].values, _gg['syl_pct'].values)
+            _grid[_r] = _m
+        del _cv
+        # rating_dyn ordinal -> chinabond curve bucket (inferred 2026-09-20 via
+        # crosstab vs issue ratings: 1=AAA 2=AA+ 3=AA 4=AA- 5=A+ 6=A 7=A-)
+        _ords = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+        _lbls = ['AAA', 'AA+', 'AA', 'AA-', 'A+', 'A', 'A-']
+        _spread = np.full(_n, np.nan)
+        _tds_all = df['trade_date'].values.astype(np.int64)
+        _yl = df['year_left'].values
+        _rd = df['rating_dyn'].values
+        _order = np.argsort(_tds_all, kind='stable')
+        _tds, _yls, _rds, _idxs = _tds_all[_order], _yl[_order], _rd[_order], _order
+        _ud, _st = np.unique(_tds, return_index=True)
+        _en = np.append(_st[1:], len(_tds))
+        for _d, _s, _e in zip(_ud, _st, _en):
+            _tenor = _yls[_s:_e]
+            _rr = _rds[_s:_e]
+            _ok = np.isfinite(_tenor) & (_tenor > 0.05)
+            for _o, _l in zip(_ords, _lbls):
+                if _l not in _cdays:
+                    continue
+                _m = _ok & (_rr == _o)
+                if not _m.any():
+                    continue
+                _j = np.searchsorted(_cdays[_l], _d, side='left') - 1
+                if _j < 0:
+                    continue
+                _tg, _yg = _grid[_l][_cdays[_l][_j]]
+                _oi = np.flatnonzero(_m)
+                _spread[_idxs[_s + _oi]] = np.interp(_tenor[_oi], _tg, _yg)
+        df['credit_spread'] = np.round(df['ytm_rt'].values - _spread, 4)
+        print('mechanism v2 merged: fr_notice_open bond-days=%d, revise_count>0=%d, '
+              'rating_dyn cov=%.3f, credit_spread cov=%.3f'
+              % (int(_fr_open.sum()), int((_rev_cnt > 0).sum()),
+                 float(df['rating_dyn'].notna().mean()),
+                 float(df['credit_spread'].notna().mean())))
         return df
 
 b = _BaseFrameLoader('{self.setting.start_date}', '{self.setting.end_date}')
