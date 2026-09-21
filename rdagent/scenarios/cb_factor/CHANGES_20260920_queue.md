@@ -47,3 +47,23 @@
   (巨潮台账 PIT 化,沿总纲 §7 版本化路径)。
 - 大规模重启(>2 worker 常驻)不在本轮:smoke G1/G2 双过 + 2027Q1 解盲后,新管线与 P1 存量
   共享同一次解盲窗口(framework §8)。
+
+## 2026-09-21 容器首航排障记录(queue 模式双容器实战)
+
+**修复四坑(前两处代码已单独提交,后两处运行态修复此处长期化)**:
+1. `_seeded_hypothesis` Hypothesis 五必填参数缺失(宿主 smoke 不经 proposal 路径故未暴露)。
+2. prompts 接口默认快照路径与 conf.local_snapshot_path 版本化耦合断裂(v2.1 改 conf 未改默认,
+   卷内旧 v1 38 列文件致 terms 容器 KeyError;已同步 v2_1 并清理两 worker 卷内旧 v1)。
+3. **shared prefix PIT 缓存不含 schema 键**(snapshot_prefix/cb_20180101_20240630.parquet 为 v1
+   38 列,PIT 前缀重跑缺新列→"produced no output"→PIT_UNVERIFIED 误拒)。运行态已清缓存重建;
+   长期修=prefix 缓存键加入 snapshot_schema_version(待办,schema bump 时必须手动清
+   data_storage/cache/rdagent_cb/snapshot_prefix/)。
+4. **容器镜像缺 gplearn**(defensive_eval 顶层 import gplearn 冻结闭包,terms 路径连带触发
+   ModuleNotFoundError→queue_error)。运行态两容器已 pip install gplearn==0.4.2;
+   长期修=镜像 requirements 或 defensive_eval 延迟 import(待办)。
+
+**首航验证点(全部达成)**:种子驱动(每轮 serving seed 无自由生成)/S0 构造忠实翻译
+(formulation 与种子逐字对齐)/名字强制落库/消费记账(落库即跳过推进下一种子)/失败不消耗
+(未落库重复 serve)/评价子进程含 queue 字段/screen 分流(queue_error 兜底文案触发)。
+容器判词=挖掘端初始 screen 非研究结论;TERM-1 容器侧 PIT_UNVERIFIED 为坑③受害者,
+研究判词以宿主 r0/r2 案卷为准。
