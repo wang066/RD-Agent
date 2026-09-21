@@ -160,8 +160,14 @@ class CBFactorHypothesisGen(FactorHypothesisGen):
                 f"citation: {seed['citation']}"
             )
             logger.info(f"queue '{queue}' serving seed {seed['seed_id']} -> {name}")
-            return Hypothesis(hypothesis=hyp, reason=seed["construction"],
-                              concise_reason=seed["hypothesis"])
+            return Hypothesis(
+                hypothesis=hyp,
+                reason=seed["construction"],
+                concise_reason=seed["hypothesis"],
+                concise_observation=seed["hypothesis"],
+                concise_justification=s0["mechanism"],
+                concise_knowledge=seed["citation"],
+            )
         raise FactorEmptyError(
             f"queue '{queue}' exhausted: every registered seed already landed"
         )
