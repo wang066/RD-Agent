@@ -281,7 +281,100 @@
           }
         }
       }
+    },
+    {
+      "seed_id": "DEF-6",
+      "factor_name": "def_bond_floor_filter",
+      "queue": "defensive_xse",
+      "hypothesis": "满仓债底过滤:月末截面持有自建纯债溢价率低(债底厚)的一半券,始终满仓不空仓",
+      "s0": {
+        "counterparty": "为凸性支付高溢价的投机者(高溢价薄债底券持有者)",
+        "mechanism": "债底厚=下行有锚(纯债价值托底),信用压力段跌不动;r0 首航横截面形态,MDD 改善 39% 且唯一过年化地板,因评价器语义未就绪而重塑,r2 以 X-G 系列正式化",
+        "predictions": [
+          "债底厚组水下月超额>0",
+          "2018/2021-2022/2024 段不劣于池",
+          "[independent] 水下月子篮纯债溢价中位数仍低于全池中位(状态自持,非收益口径)"
+        ],
+        "fields_asof": "ytm_rt(T 日)/coupon_sched(静态)/maturity_redeem_price(静态)/close(T 日);PV 贴现率 r=max(ytm_rt,0)/100 负 ytm 钳制"
+      },
+      "construction": "PV=剩余 coupon 步票息+到期赎回价按 r 逐年贴现;pbp=close/PV−1。月末截面 hold=1 当 pbp<截面中位(债底厚一半),否则 0。输出月末 hold 三列,评价走 X-G 系列(同桶随机选券为随机化检验)。",
+      "citation": "支撑:cb_xingye_premium_curve 债底判例+r0 smoke 横截面形态首航读数(仅形态依据,判词以 r2 为准);排除:A9(不做期限溢价横截面排序主张,X-G4 检验的是同价格桶内选择)",
+      "status": "registered",
+      "eval_config": {
+        "kind": "defensive_xse"
+      },
+      "primary": {
+        "select": "pbp<median",
+        "variants_disclosure_only": [
+          "pbp<q40/q60"
+        ]
+      }
+    },
+    {
+      "seed_id": "DEF-7",
+      "factor_name": "def_divergence_filter",
+      "queue": "defensive_xse",
+      "hypothesis": "分歧券级过滤:月末剔除分歧大的券(换手率 20 日均值前 20%×同期涨幅后 50%=高换手滞涨),满仓持有其余",
+      "s0": {
+        "counterparty": "接力分歧券的尾部追涨散户;防守方=持有其余券的投资者",
+        "mechanism": "分歧大的券(高换手但价格滞涨)=主力出货散户接力,后续下行风险与波动集中;游资五问券级判例(h20 +79bp t=15.9,未中性化)的防守面转译——DEF-1 篮子门首航 core=0(整篮空仓砍掉涨月),r2 转券级剔除",
+        "predictions": [
+          "被剔除券的次月收益弱于保留券",
+          "子篮水下月超额>0",
+          "[independent] 被剔除券次月已实现波动率高于保留券(风险口径,不依赖收益判据)"
+        ],
+        "fields_asof": "turnover_rate/close 量价 T 日"
+      },
+      "construction": "每日 div=rank(to20)>0.8 ∧ rank(ret20)<0.5;月末截面 hold=0 当券为分歧态,否则 1(满仓持有非分歧券)。输出月末 hold 三列。",
+      "citation": "支撑:cb_youguz_target_selection_20260828 分歧标记轴(防守型诊断线索);排除:A6(输入为分布形状且押横截面反转者死——本卡输入是券级二值状态,押持有非分歧券,不押反转)",
+      "status": "registered",
+      "eval_config": {
+        "kind": "defensive_xse"
+      },
+      "primary": {
+        "exclude": "to20 q80 × ret20 q50",
+        "variants_disclosure_only": [
+          "q90/q40"
+        ]
+      }
+    },
+    {
+      "seed_id": "TERM-4",
+      "factor_name": "term_no_revise_signal",
+      "queue": "terms",
+      "hypothesis": "公告不下修信号:董事会决议不下修(no_revise_days_since 事件)后负超额(与下修利好镜像)",
+      "s0": {
+        "counterparty": "误读管理层意图的交易者(把触发进度当作下修概率)",
+        "mechanism": "拒绝下修=现金流约束/市值管理信号,条款博弈价值离开持有人;覃汉下修博弈判例的另一半,与已死下修族(A10 横截面)不同轴",
+        "predictions": [
+          "公告后 h20 净超额为负",
+          "高纯股性组(>130)效应更强(期权价值受损更直接)",
+          "[independent] 公告后券的信用利差/换手分层状态(非收益口径,披露级)"
+        ],
+        "fields_asof": "no_revise_days_since 旗标 announcement T+1(schema v2.1,宿主重建 2086 事件/465 券/2021-2026;覆盖偏斜 2023+ 披露,标题纯度 100%)"
+      },
+      "construction": "事件=no_revise_days_since==0;因子输出=事件窗指示留档;主评价走事件研究(h=5/20/60,T+1 open 入,池等权对照,净 20bp)。",
+      "citation": "排除声明:A10 下修方向横截面族 8 支全灭——本卡是公告后事件窗,不押横截面;支撑:覃汉下修博弈解析(事前博弈收益判例)",
+      "status": "registered",
+      "eval_config": {
+        "kind": "terms",
+        "flag": "no_revise",
+        "direction": "-",
+        "stratify": {
+          "price_band": {
+            ">130": "-",
+            "<110": "+"
+          }
+        }
+      },
+      "primary": {
+        "h": 20,
+        "variants_disclosure_only": [
+          "h5",
+          "h60"
+        ]
+      }
     }
   ],
-  "revision": "r1 (2026-09-20 late): external read-only review driven - DEF-3 split into 3a/3b (OR-logic was two hypotheses), DEF-4 reshaped to basket-level gate (coverage of negative pure-bond premium), every defensive seed gains an [independent] third prediction (risk/state口径) and a primary arm declaration (variants disclosure-only)."
+  "revision": "r1 (2026-09-20 late): external read-only review driven - DEF-3 split into 3a/3b (OR-logic was two hypotheses), DEF-4 reshaped to basket-level gate (coverage of negative pure-bond premium), every defensive seed gains an [independent] third prediction (risk/state口径) and a primary arm declaration (variants disclosure-only). | r2 (2026-09-21): +DEF-6/DEF-7 cross-sectional always-invested seeds (defensive_xse queue, X-G gates), TERM-4 pending snapshot v2.1."
 }

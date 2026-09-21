@@ -54,6 +54,10 @@ cb_factor_data_fields: |-
     revision 下修; routine ex-rights adjustments are excluded by a >=5% price-cut
     rule - when in doubt verify against a step drop in effective_conv_price),
     revise_count (number of downward revisions so far, 0 = never revised),
+    no_revise_days_since (trading days since the latest board decision NOT to
+      revise the conversion price; cninfo ledger, announcement T+1; schema v2.1
+      2026-09-21 - coverage skewed 2023+: 2021:20 / 2022:222 / 2023-2026 body;
+      titles 100% pure '不向下修正' announcements).
     put_days_since (trading days since the latest put-back application window
     opened; NaN before the bond ever enters a put period)
   - Conversion: conv_price (static conversion price), effective_conv_price (accounts for

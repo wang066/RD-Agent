@@ -50,7 +50,7 @@ def _snapshot(myakshare_path: str) -> pd.DataFrame:
     """Column-pruned schema-v2 snapshot, loaded once per subprocess."""
     global _SNAP
     if _SNAP is None:
-        p = Path(myakshare_path) / "data_storage/exploration/rdagent_cb_snapshot_v2.parquet"
+        p = Path(myakshare_path) / "data_storage/exploration/rdagent_cb_snapshot_v2_1.parquet"
         _SNAP = pd.read_parquet(p)
         _SNAP["coupon_sched"] = _SNAP["coupon_sched"].fillna("")
     return _SNAP
@@ -207,6 +207,26 @@ def _flatten(rep: dict) -> dict:
     return out
 
 
+def evaluate_defensive_xse(myakshare_path: str, matrix: pd.DataFrame) -> dict:
+    """Cross-sectional defensive filter (r2): always-invested month-end bond
+    selection (DEF-6/DEF-7 form). Verdict gates come from xse_eval (X-G
+    series: stratified random peer as the randomization test - off/placebo
+    semantics are void for a never-cash filter)."""
+    import sys as _sys
+    from pathlib import Path as _P
+
+    p = str(_P(myakshare_path) / "research_layer" / "factor_evaluation")
+    if p not in _sys.path:
+        _sys.path.insert(0, p)
+    import xse_eval as xe
+
+    panel = _pool_panel(myakshare_path, _import_evaluators(myakshare_path)[0])
+    hold = matrix.sort_index()
+    rep = xe.evaluate_xse_filter(panel, hold)
+    rep["queue"] = "defensive_xse"
+    return _flatten(rep)
+
+
 def evaluate(queue: str, myakshare_path: str, factor_name: str,
              matrix: pd.DataFrame) -> dict:
     cfg = eval_config_for(factor_name)
@@ -214,6 +234,8 @@ def evaluate(queue: str, myakshare_path: str, factor_name: str,
         return {"queue": queue, "queue_error": f"no registered seed for {factor_name}"}
     if queue == "defensive":
         return evaluate_defensive(myakshare_path, matrix)
+    if queue == "defensive_xse":
+        return evaluate_defensive_xse(myakshare_path, matrix)
     if queue == "terms":
         de, te = _import_evaluators(myakshare_path)
         snap = _snapshot(myakshare_path)

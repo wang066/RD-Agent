@@ -17,8 +17,8 @@ class CBFactorSettings(BasePropSetting):
     # clause terms, coupon schedule) + PIT event timeline flags + dynamic rating
     # + chinabond credit_spread. Versioned filename so old v1 snapshots are
     # never silently reused; bump snapshot_schema_version together with it.
-    data_snapshot_path: str = "/app/myAKShare/data_storage/exploration/rdagent_cb_snapshot_v2.parquet"
-    snapshot_schema_version: int = 2
+    data_snapshot_path: str = "/app/myAKShare/data_storage/exploration/rdagent_cb_snapshot_v2_1.parquet"
+    snapshot_schema_version: int = 3
     factor_warehouse_path: str = "/app/myAKShare/data_storage/warehouse/factors/convertible_bond"
     factor_output_path: str | None = None
     """Optional isolated directory for trial factors; the warehouse remains read-only for deduplication."""
@@ -49,7 +49,7 @@ class CBFactorSettings(BasePropSetting):
     )
     workspace_root: str = "git_ignore_folder/cb_factor_workspaces"
     # fast local caches (volume-backed) so hot rounds avoid 9p reads
-    local_snapshot_path: str = "git_ignore_folder/cb_snapshot_v2.parquet"
+    local_snapshot_path: str = "git_ignore_folder/cb_snapshot_v2_1.parquet"
     monthend_cache_path: str = "git_ignore_folder/factor_monthend_cache.pkl"
     cbdaily_cache_path: str = "git_ignore_folder/cb_daily_cache.parquet"
     exposure_cache_path: str = "git_ignore_folder/exposure_monthend_cache.pkl"

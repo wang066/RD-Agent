@@ -342,6 +342,25 @@ class _BaseFrameLoader(CBFactorBuilder):
         _cpc = _cpc[_cpc['ratio'] < 0.95]
         _put = _ev[(_ev.event_family == 'PUT') & (_ev.event_stage == 'APPLICATION_OPEN')].dropna(
             subset=['avail'])
+        # r2 (2026-09-21): NO_REVISION_DECISION (公告不下修) lives in the cninfo
+        # ledger, not resolved.parquet; the ledger's ts_code is the UNDERLYING
+        # STOCK - the bond code is cb_bond_codes (host-build pitfall caught and
+        # mirrored here). avail = first trading day AFTER the announcement
+        # (conservative T+1). Purity audited 2026-09-21: titles 100%
+        # "不向下修正" (zero mixed redeem/put wording), 2363 rows, coverage
+        # skewed 2023+ (2021:20 / 2022:222 / 2023-2026 main body).
+        _nrv = pd.read_parquet(os.path.join(r"{myakshare_path}", 'data_storage',
+                                            'sources', 'cninfo_announcement',
+                                            'cb_event_ledger_20180102_20260827.parquet'))
+        _nrv = _nrv[_nrv['event_stage'] == 'NO_REVISION_DECISION'].dropna(
+            subset=['announcement_date', 'cb_bond_codes'])
+        _nrv = _nrv.assign(ts_code=_nrv['cb_bond_codes'].astype(str).str.strip())
+        _all_days = np.sort(df['trade_date'].unique())
+        def _next_td(_x):
+            _i = np.searchsorted(_all_days, int(_x), side='right')
+            return int(_all_days[_i]) if _i < len(_all_days) else None
+        _nrv = _nrv.assign(avail=_nrv['announcement_date'].astype(np.int64).map(_next_td))
+        _nrv = _nrv.dropna(subset=['avail'])
 
         df = df.sort_values(['ts_code', 'trade_date']).reset_index(drop=True)
         _n = len(df)
@@ -352,9 +371,10 @@ class _BaseFrameLoader(CBFactorBuilder):
         _d_revise = np.full(_n, np.nan)
         _rev_cnt = np.zeros(_n, dtype=np.int32)
         _d_put = np.full(_n, np.nan)
+        _d_norev = np.full(_n, np.nan)
         _eb = dict()
         for _nm, _g in (('notice', _notice), ('nocall', _nocall),
-                        ('cpc', _cpc), ('put', _put)):
+                        ('cpc', _cpc), ('put', _put), ('norev', _nrv)):
             _m = dict()
             for _k, _gg in _g.groupby('ts_code'):
                 _m[_k] = np.sort(_gg['avail'].astype(np.int64).values)
@@ -382,6 +402,8 @@ class _BaseFrameLoader(CBFactorBuilder):
                 elif _nm == 'cpc':
                     _d_revise[_start:_start + _size] = _days
                     _rev_cnt[_start:_start + _size] = _last + 1
+                elif _nm == 'norev':
+                    _d_norev[_start:_start + _size] = _days
                 else:
                     _d_put[_start:_start + _size] = _days
             if _code in _ne:
@@ -397,7 +419,8 @@ class _BaseFrameLoader(CBFactorBuilder):
         df['revise_days_since'] = _d_revise
         df['revise_count'] = _rev_cnt
         df['put_days_since'] = _d_put
-        del _ev, _fr, _notice, _nocall, _cpc, _put
+        df['no_revise_days_since'] = _d_norev
+        del _ev, _fr, _notice, _nocall, _cpc, _put, _nrv
 
         _rat = pd.read_parquet('data_storage/warehouse/cb_misc_sources/rating.parquet')
         _rat = _rat[(_rat['trade_date'] >= int(df['trade_date'].min()))
