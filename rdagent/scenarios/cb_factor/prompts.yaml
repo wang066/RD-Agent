@@ -92,7 +92,7 @@ cb_factor_interface: |-
       import pandas as pd
       snap = os.environ.get(
           "CB_SNAPSHOT_PATH",
-          "/app/RD-Agent/git_ignore_folder/cb_snapshot.parquet",
+          "/app/RD-Agent/git_ignore_folder/cb_snapshot_v2_1.parquet",
       )
       df = pd.read_parquet(snap)
       out = calculate(df)[["trade_date", "ts_code", "factor_value"]]
