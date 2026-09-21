@@ -76,67 +76,61 @@ def _month_end_dates(df: pd.DataFrame) -> np.ndarray:
 
 
 def evaluate_defensive(myakshare_path: str, matrix: pd.DataFrame) -> dict:
-    """matrix: trade_date-indexed hold{0,1} panel. Month-end sampling:
-    decision at month-end t applies to month t->t+1 (gate[i]=h[i-1], first
-    month dropped). Sub-basket = hold==1 names; empty sub-basket = cash month.
-    peer = full-pool equal-weight always-on (same gplearn cost口径).
+    """matrix: trade_date-indexed hold{0,1} panel (r1 canonical口径).
+
+    Decision at month-end t_s applies to the month (t_s, t_e]: entry =
+    first-next-trading-day open after t_s, exit likewise after t_e - the
+    SAME pairing as defensive_eval.build_monthly_panel (r0's close-to-close
+    sub-basket与 next-open peer 的口径分裂已修,评审第1条).
+    Sub-basket = hold(t_s)>0.5 names ∩ month rets; empty = cash month.
+    peer = full-pool always-on (same canonical panel); the panel's per-bond
+    rets matrix feeds the price-bucket stratified random peer (disclosure).
     """
     de, _ = _import_evaluators(myakshare_path)
     snap = _snapshot(myakshare_path)
-    me = _month_end_dates(snap)
-    hold_me = matrix.loc[matrix.index.isin(me)]
-    hold_me = hold_me.sort_index()
-    me_dates = [d for d in hold_me.index if d in set(me)]
-    hold_me = hold_me.loc[me_dates]
-
-    px = snap[["trade_date", "ts_code", "close"]].dropna()
-    px_me = px[px["trade_date"].isin(set(me_dates))]
-    piv_close = px_me.pivot(index="trade_date", columns="ts_code", values="close").sort_index()
-    close_me = {int(d): piv_close.loc[d].dropna() for d in piv_close.index}
+    panel = _pool_panel(myakshare_path, de)
+    sig = panel["_sig_dates"]
+    rets = panel["_rets"]
+    hold = matrix.sort_index()
+    hold_me = hold.loc[hold.index.isin(set(sig))]
 
     gross, gate, sets = [], [], []
-    for prev, cur in zip(me_dates[:-1], me_dates[1:]):
-        sp, sc = close_me[int(prev)], close_me[int(cur)]
-        h_prev = hold_me.loc[prev]
-        hold_names = set(h_prev.index[h_prev.fillna(0) > 0.5])
-        common = sp.index.intersection(sc.index)
-        if len(common) == 0:
-            continue
-        if hold_names:
-            sel = common.intersection(pd.Index(list(hold_names)))
-            if len(sel) == 0:
-                gross.append(0.0)
-                gate.append(False)
-                sets.append(frozenset())
-            else:
-                gross.append(float((sc[sel] / sp[sel] - 1.0).mean()))
-                gate.append(True)
-                sets.append(frozenset(sel))
+    for i, d in enumerate(sig):
+        r = rets.iloc[i].dropna()
+        if d in hold_me.index:
+            h = hold_me.loc[d]
+            names = set(h.index[h.fillna(0) > 0.5])
+            sub = r.index[r.index.isin(names)]
         else:
-            gross.append(0.0)  # cash month: zero gross, gate=False
+            sub = pd.Index([])
+        if len(sub):
+            gross.append(float(r[sub].mean()))
+            gate.append(True)
+            sets.append(frozenset(sub))
+        else:
+            gross.append(0.0)  # cash month
             gate.append(False)
             sets.append(frozenset())
     sizes = np.array([len(s) for s in sets], dtype=float)
-    overlaps = np.array([len(sets[k] & sets[k + 1]) for k in range(len(sets) - 1)], dtype=float)
-    years = (pd.Timestamp(str(me_dates[-1])) - pd.Timestamp(str(me_dates[1]))).days / 365.25
+    overlaps = np.array(
+        [len(sets[k] & sets[k + 1]) for k in range(len(sets) - 1)], dtype=float
+    ) if len(sets) > 1 else np.array([], dtype=float)
 
-    # peer = full pool always-on, aligned to the SAME month ends
-    pool = _pool_panel(myakshare_path, de)
-    pg = pool["gross"]
-    pg = pg[1:]  # align: drop first month like the gate series
-    n = min(len(gross), len(pg))
-    peer_net, _ = de.gated_net(np.ones(n, dtype=bool), pg[-n:], pool["sizes"][-n:],
-                               pool["overlaps"][-(n - 1):] if n > 1 else pool["overlaps"][-1:],
-                               de.SIDE_MAIN)
-    peer_ann = de.ann_from_net(peer_net, years)
-
-    panel = {
-        "dates": me_dates[1:][-n:], "gross": np.asarray(gross[-n:]),
-        "sizes": sizes[-n:], "overlaps": overlaps[-(n - 1):] if n > 1 else overlaps[-1:],
-        "years": years,
+    sub_panel = {
+        "dates": sig, "gross": np.asarray(gross, dtype=float),
+        "sizes": sizes, "overlaps": overlaps, "years": panel["years"],
+        "panel": "next_open_canonical_subbasket",
+        "_close_me": panel["_close_me"], "_sig_dates": sig, "_rets": rets,
     }
-    rep = de.evaluate_defensive_gate(
-        panel, np.asarray(gate[-n:], dtype=bool), peer_net=peer_net, peer_ann=peer_ann)
+    # peer = FULL POOL always-on on the same canonical pairing (the sub-panel's
+    # implicit peer would be the sub-basket itself - wrong by construction)
+    peer_net, _ = de.gated_net(np.ones(len(panel["gross"]), dtype=bool),
+                               panel["gross"], panel["sizes"], panel["overlaps"],
+                               de.SIDE_MAIN)
+    peer_ann = de.ann_from_net(peer_net, panel["years"])
+    rep = de.evaluate_defensive_gate(sub_panel, np.asarray(gate, dtype=bool),
+                                     rets_matrix=rets,
+                                     peer_net=peer_net, peer_ann=peer_ann)
     rep["queue"] = "defensive"
     return _flatten(rep)
 
