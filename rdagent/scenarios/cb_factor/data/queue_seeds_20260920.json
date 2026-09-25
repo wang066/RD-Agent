@@ -20,7 +20,7 @@
    },
    "construction": "每日 divergence=rank(to20)高 且 rank(ret20)低(前20%换手×后50%涨幅)。月末截面占比 > expanding 75 分位(min 12 月,不足 hold=1)→ 下月 hold=0。输出每日 hold 三列,canonical 评价在月末采样。",
    "citation": "支撑:cb_youguz_target_selection_20260828 分歧标记轴(防守型诊断线索);排除:A6",
-   "status": "registered",
+   "status": "consumed",
    "eval_config": {
     "kind": "defensive"
    },
@@ -51,7 +51,7 @@
    },
    "construction": "月末 density=mean(fr_notice_open);> expanding 75 分位(min 12)→ 下月 hold=0。",
    "citation": "支撑:cb_hf_sixstate(2024 惩罚)/gplearn 门空仓段(防守型诊断线索);排除:A2",
-   "status": "registered",
+   "status": "consumed",
    "eval_config": {
     "kind": "defensive"
    },
@@ -82,7 +82,7 @@
    },
    "construction": "日频 spread 中位数序列;月末值在过去 252 交易日(含当日)的分位>0.8 → 下月 hold=0。",
    "citation": "支撑:2024 信用事件判例;排除:无(r1 自 DEF-3 拆出,单一假设单一判据)",
-   "status": "registered",
+   "status": "consumed",
    "eval_config": {
     "kind": "defensive"
    },
@@ -113,7 +113,7 @@
    },
    "construction": "月末截面 downgrade_frac=mean(rating_dyn 比上月末升高);>0.10 → 下月 hold=0。",
    "citation": "支撑:2024 信用事件判例;排除:无(r1 自 DEF-3 拆出)",
-   "status": "registered",
+   "status": "consumed",
    "eval_config": {
     "kind": "defensive"
    },
@@ -144,7 +144,7 @@
    },
    "construction": "自建 PV=剩余 coupon_sched 步票息+到期赎回价按 r 逐年贴现;pure_bond_premium=close/PV−1。月末覆盖度=mean(pbp<0);< expanding 25 分位(min 12)→ 下月 hold=0。输出每日 hold 三列。",
    "citation": "支撑:cb_xingye_premium_curve 债底判例(防守型诊断线索);排除:A9(不做期限溢价横截面排序)",
-   "status": "registered",
+   "status": "consumed",
    "eval_config": {
     "kind": "defensive"
    },
@@ -175,7 +175,7 @@
    },
    "construction": "月末 frac=mean(premium_rt>=50);> expanding 75 分位(min 12)→ 下月 hold=0。",
    "citation": "支撑:cb_youguz 低溢价池(防守型诊断线索);排除:A1/A6",
-   "status": "registered",
+   "status": "consumed",
    "eval_config": {
     "kind": "defensive"
    },
@@ -205,7 +205,7 @@
    },
    "construction": "事件=fr_days_since_nocall==0 的 (ts,date)。因子输出=事件持有窗指示(fr_days_since_nocall∈[0,20] 为 1,其余 0),供仓库留档;主评价走事件研究(_queue_eval 直接调 terms_eval)。",
    "citation": "排除声明:A2 横截面触发占用不做,本卡是公告后事件窗",
-   "status": "registered",
+   "status": "consumed",
    "eval_config": {
     "kind": "terms",
     "flag": "nocall",
@@ -234,7 +234,7 @@
    },
    "construction": "事件=put_days_since==0 且事件日 conv_value<70 且 year_left<2(回售压力态进入)。因子输出=事件窗指示,主评价走事件研究。",
    "citation": "排除声明:A7 put-rebound 短窗反转不做,押 60 日博弈段;A10 下修横截面不做",
-   "status": "registered",
+   "status": "consumed",
    "eval_config": {
     "kind": "terms",
     "flag": "put",
@@ -266,7 +266,7 @@
    },
    "construction": "事件=每券首次满足 year_left<1.5 且当日自建 pure_bond_premium>截面 70 分位(state_entry 型,非旗标)。因子输出=事件窗指示,主评价走事件研究(分层:高溢价组 vs 低溢价组)。",
    "citation": "排除声明:A9 期限/波动溢价横截面排序不做,本卡是到期事件窗负超额规避读数",
-   "status": "registered",
+   "status": "consumed",
    "eval_config": {
     "kind": "terms",
     "direction": "-",
@@ -299,7 +299,7 @@
    },
    "construction": "PV=剩余 coupon 步票息+到期赎回价按 r 逐年贴现;pbp=close/PV−1。月末截面 hold=1 当 pbp<截面中位(债底厚一半),否则 0。输出月末 hold 三列,评价走 X-G 系列(同桶随机选券为随机化检验)。",
    "citation": "支撑:cb_xingye_premium_curve 债底判例+r0 smoke 横截面形态首航读数(仅形态依据,判词以 r2 为准);排除:A9(不做期限溢价横截面排序主张,X-G4 检验的是同价格桶内选择)",
-   "status": "registered",
+   "status": "consumed",
    "eval_config": {
     "kind": "defensive_xse"
    },
@@ -327,7 +327,7 @@
    },
    "construction": "每日 div=rank(to20)>0.8 ∧ rank(ret20)<0.5;月末截面 hold=0 当券为分歧态,否则 1(满仓持有非分歧券)。输出月末 hold 三列。",
    "citation": "支撑:cb_youguz_target_selection_20260828 分歧标记轴(防守型诊断线索);排除:A6(输入为分布形状且押横截面反转者死——本卡输入是券级二值状态,押持有非分歧券,不押反转)",
-   "status": "registered",
+   "status": "consumed",
    "eval_config": {
     "kind": "defensive_xse"
    },
@@ -355,7 +355,7 @@
    },
    "construction": "事件=no_revise_days_since==0;因子输出=事件窗指示留档;主评价走事件研究(h=5/20/60,T+1 open 入,池等权对照,净 20bp)。",
    "citation": "排除声明:A10 下修方向横截面族 8 支全灭——本卡是公告后事件窗,不押横截面;支撑:覃汉下修博弈解析(事前博弈收益判例)",
-   "status": "registered",
+   "status": "consumed",
    "eval_config": {
     "kind": "terms",
     "flag": "no_revise",
@@ -468,5 +468,5 @@
    }
   }
  ],
- "revision": "r1 (2026-09-20 late): external read-only review driven - DEF-3 split into 3a/3b (OR-logic was two hypotheses), DEF-4 reshaped to basket-level gate (coverage of negative pure-bond premium), every defensive seed gains an [independent] third prediction (risk/state口径) and a primary arm declaration (variants disclosure-only). | r2 (2026-09-21): +DEF-6/DEF-7 cross-sectional always-invested seeds (defensive_xse queue, X-G gates), TERM-4 pending snapshot v2.1. | r3 (2026-09-25): +DEF-8 underwater depth gate (V7/gplearn-decay priors) +TERM-5 redeem notice event +TERM-6 first revise event (mining restart, glm-5.3). myAKShare prereg: rdagent_defensive/terms_queue_prereg_20260920.md r3 sections, H_rdagent_queue_r3 REGISTERED 2026-09-25T21:55:23+08:00."
+ "revision": "r1 (2026-09-20 late): external read-only review driven - DEF-3 split into 3a/3b (OR-logic was two hypotheses), DEF-4 reshaped to basket-level gate (coverage of negative pure-bond premium), every defensive seed gains an [independent] third prediction (risk/state口径) and a primary arm declaration (variants disclosure-only). | r2 (2026-09-21): +DEF-6/DEF-7 cross-sectional always-invested seeds (defensive_xse queue, X-G gates), TERM-4 pending snapshot v2.1. | r3 (2026-09-25): +DEF-8 underwater depth gate (V7/gplearn-decay priors) +TERM-5 redeem notice event +TERM-6 first revise event (mining restart, glm-5.3). myAKShare prereg: rdagent_defensive/terms_queue_prereg_20260920.md r3 sections, H_rdagent_queue_r3 REGISTERED 2026-09-25T21:55:23+08:00. | r3b (2026-09-25 22:10 +08:00 bookkeeping fix): r0-r2 seeds (12) flipped registered->consumed. They were consumed HOST-side (frozen verdicts in myAKShare case files cb_rdagent_queue_smoke_20260920/r1/r2) but never landed parquets in the container-checked dirs, so the container name-level accounting re-served them after restart (live evidence: DEF-3a re-served 14:02:45Z). Re-execution in container adds nothing (container screens are not research verdicts). Only DEF-8/TERM-5/TERM-6 remain registered."
 }
