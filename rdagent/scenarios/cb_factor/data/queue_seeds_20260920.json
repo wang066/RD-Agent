@@ -392,7 +392,7 @@
    },
    "construction": "池月频净值=等权peer o2o序列(评价器同源);underwater=nav/cummax-1;月末深度>=expanding 80分位(min 12月,不足分位时hold=1)→下月hold=0,否则hold=1。输出月末hold列。。实现硬约束(3GB RLIMIT,2026-09-25夜8/8次MemoryError教训):先从共享cb_daily缓存把行情聚合到月频窄表(仅月末行,~100月x全券),池净值逐月标量循环累积;禁止全日级pivot/groupby.rolling/MultiIndex物化与任何日频宽表重排;中间物任何时刻不得超月频帧尺寸",
    "citation": "支撑:V7水下A 117bp>C 45bp(回撤期跳池首证据,defensive_candidates_validation_20260921)/gplearn衰减门GATE_CANDIDATE_WATCH_ELIGIBLE影子资格;排除:A1-A12零命中(时序仓位门非横截面排序)",
-   "status": "registered",
+   "status": "consumed",
    "eval_config": {
     "kind": "defensive"
    },
@@ -402,7 +402,8 @@
     "variants_disclosure_only": [
      "pctile 0.75/0.85/0.9"
     ]
-   }
+   },
+   "consumed_note": "r3 container exercise closed 2026-09-26 03:2xZ: 14 coding attempts (6 with the r3c anti-fat constraints) all failed at the CoSTEER coder stage on RLIMIT memory budget (pool-NAV implementations; one executed OK but rejected by the coder evaluator). Deterministic engineering failure, NOT a research verdict. Host-side defensive_eval judgment pending in myAKShare r3 validation. Container cb-mine stopped to stop the token burn per user anti-idle order."
   },
   {
    "seed_id": "TERM-5",
@@ -470,5 +471,5 @@
    "consumed_note": "r3 container-side landing 2026-09-25/26 in cb-mine-2 rejected volume: TERM-5 dedup REDUNDANT vs safety flag cb_redeem_force_sell (mean|corr|0.88, mechanical same-event-set); TERM-6 SCREEN_FAIL KeyError flag (coder/eval column contract mismatch). Both NOT research verdicts; host-side terms_eval judgment pending in myAKShare r3 validation. Host dirs are blind to container volume landings, so status flip is the bookkeeping of record."
   }
  ],
- "revision": "r1 (2026-09-20 late): external read-only review driven - DEF-3 split into 3a/3b (OR-logic was two hypotheses), DEF-4 reshaped to basket-level gate (coverage of negative pure-bond premium), every defensive seed gains an [independent] third prediction (risk/state口径) and a primary arm declaration (variants disclosure-only). | r2 (2026-09-21): +DEF-6/DEF-7 cross-sectional always-invested seeds (defensive_xse queue, X-G gates), TERM-4 pending snapshot v2.1. | r3 (2026-09-25): +DEF-8 underwater depth gate (V7/gplearn-decay priors) +TERM-5 redeem notice event +TERM-6 first revise event (mining restart, glm-5.3). myAKShare prereg: rdagent_defensive/terms_queue_prereg_20260920.md r3 sections, H_rdagent_queue_r3 REGISTERED 2026-09-25T21:55:23+08:00. | r3b (2026-09-25 22:10 +08:00 bookkeeping fix): r0-r2 seeds (12) flipped registered->consumed. They were consumed HOST-side (frozen verdicts in myAKShare case files cb_rdagent_queue_smoke_20260920/r1/r2) but never landed parquets in the container-checked dirs, so the container name-level accounting re-served them after restart (live evidence: DEF-3a re-served 14:02:45Z). Re-execution in container adds nothing (container screens are not research verdicts). Only DEF-8/TERM-5/TERM-6 remain registered. | r3c (2026-09-26): DEF-8 construction + anti-fat implementation constraints after 8/8 RLIMIT-3GB MemoryError overnight (economics unchanged); TERM-5/TERM-6 flipped consumed (container-volume landings invisible to host dirs; research verdicts pending host-side)."
+ "revision": "r1 (2026-09-20 late): external read-only review driven - DEF-3 split into 3a/3b (OR-logic was two hypotheses), DEF-4 reshaped to basket-level gate (coverage of negative pure-bond premium), every defensive seed gains an [independent] third prediction (risk/state口径) and a primary arm declaration (variants disclosure-only). | r2 (2026-09-21): +DEF-6/DEF-7 cross-sectional always-invested seeds (defensive_xse queue, X-G gates), TERM-4 pending snapshot v2.1. | r3 (2026-09-25): +DEF-8 underwater depth gate (V7/gplearn-decay priors) +TERM-5 redeem notice event +TERM-6 first revise event (mining restart, glm-5.3). myAKShare prereg: rdagent_defensive/terms_queue_prereg_20260920.md r3 sections, H_rdagent_queue_r3 REGISTERED 2026-09-25T21:55:23+08:00. | r3b (2026-09-25 22:10 +08:00 bookkeeping fix): r0-r2 seeds (12) flipped registered->consumed. They were consumed HOST-side (frozen verdicts in myAKShare case files cb_rdagent_queue_smoke_20260920/r1/r2) but never landed parquets in the container-checked dirs, so the container name-level accounting re-served them after restart (live evidence: DEF-3a re-served 14:02:45Z). Re-execution in container adds nothing (container screens are not research verdicts). Only DEF-8/TERM-5/TERM-6 remain registered. | r3c (2026-09-26): DEF-8 construction + anti-fat implementation constraints after 8/8 RLIMIT-3GB MemoryError overnight (economics unchanged); TERM-5/TERM-6 flipped consumed (container-volume landings invisible to host dirs; research verdicts pending host-side). | r3d (2026-09-26 03:2xZ): DEF-8 flipped consumed (14/14 coder-stage RLIMIT failures incl. 6 with anti-fat constraints; engineering-consumed, host defensive_eval judgment pending); cb-mine stopped; r3 container exercise closed, all three seeds host-judgment pending."
 }
