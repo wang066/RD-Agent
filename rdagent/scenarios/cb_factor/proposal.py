@@ -35,6 +35,20 @@ def _raise_outage_as_empty(e: RuntimeError, stage: str) -> None:
     raise e
 
 
+class QueueExhaustedError(Exception):
+    """Terminal: queue mode has no unconsumed registered seed left.
+
+    Deliberately NOT a FactorEmptyError subclass: FactorEmptyError sits in
+    CBFactorRDLoop.skip_loop_error, so an exhausted queue would otherwise
+    spin the loop (serve-nothing -> feedback -> serve-nothing) until an
+    escaping variant kills the process (observed 2026-09-22 & 09-25:
+    exhausted terms/defensive queue crash-looped rc=1 every ~5.5 min with
+    zero output). loop.py catches this type in main() and parks the worker
+    (zero CPU, zero LLM calls) until new seeds are registered and the
+    container is restarted.
+    """
+
+
 def _normalize_direction(raw: object) -> int | None:
     """+1/-1 from free-form model output ("+1", "-1", "positive", "负", ...).
 
@@ -139,7 +153,7 @@ class CBFactorHypothesisGen(FactorHypothesisGen):
             if x.get("queue") == queue and x.get("status") == "registered"
         ]
         if not seeds:
-            raise FactorEmptyError(f"queue '{queue}' has no registered seeds")
+            raise QueueExhaustedError(f"queue '{queue}' has no registered seeds")
         taken_dirs = [
             Path(s.factor_warehouse_path),
             Path(s.factor_output_path or s.factor_warehouse_path),
@@ -168,7 +182,7 @@ class CBFactorHypothesisGen(FactorHypothesisGen):
                 concise_justification=s0["mechanism"],
                 concise_knowledge=seed["citation"],
             )
-        raise FactorEmptyError(
+        raise QueueExhaustedError(
             f"queue '{queue}' exhausted: every registered seed already landed"
         )
 

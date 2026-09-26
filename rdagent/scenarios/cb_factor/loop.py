@@ -189,7 +189,35 @@ def main(
             loop = None
     if loop is None:
         loop = CBFactorRDLoop(CB_PROP_SETTING())
-    asyncio.run(loop.run(step_n=step_n, loop_n=loop_n, all_duration=all_duration))
+    try:
+        asyncio.run(loop.run(step_n=step_n, loop_n=loop_n, all_duration=all_duration))
+    except Exception as e:  # noqa: BLE001
+        from rdagent.scenarios.cb_factor.proposal import QueueExhaustedError
+
+        if not isinstance(e, QueueExhaustedError):
+            raise
+        # Park instead of exiting: the wrapper bash loop would otherwise
+        # restart loop.py every ~30s and re-hit the exhausted queue (the
+        # 2026-09-22/25 rc=1 crash-loop). Parked = zero CPU, zero LLM calls;
+        # register new seeds (status=registered) and `docker restart` to resume.
+        import time
+
+        from rdagent.scenarios.cb_factor.conf import CB_FACTOR_SETTING
+
+        marker = (
+            Path(CB_FACTOR_SETTING.shared_cache_root)
+            / f"queue_parked_{os.environ.get('HOSTNAME', 'host')}.flag"
+        )
+        try:
+            marker.write_text(f"{e}\n", encoding="utf-8")
+        except OSError:  # marker is observability only, never fatal
+            pass
+        logger.info(
+            f"QUEUE PARKED: {e}. No unconsumed registered seed remains; parking "
+            f"(no further LLM calls). To resume: add seeds and docker restart."
+        )
+        while True:
+            time.sleep(3600)
 
 
 if __name__ == "__main__":
