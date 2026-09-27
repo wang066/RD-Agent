@@ -578,7 +578,7 @@
    },
    "construction": "月末窄表两列 AND 阈值:(stk_eps<=0) AND (stk_close<3) -> hold=0,其余 hold=1;任一列缺失券保留 hold=1。实现硬约束(3GB RLIMIT 教训):仅在月末行窄表上单列/两列阈值,禁全日级物化/日频宽表重排;缺失列的券保留 hold=1 并披露缺失率",
    "citation": "外部锚:广发金工 2026-02 框架内含财务类强制退市风险筛选/兴证固收'海印们'资产负债维度信用风险分析/大公国际 2024 信用迁徙路径;排除:A11 carve-out(水平底线×监管规则带,非 repair 词族 delta×期限结构模具)/A4(真 T+1 财务列非价格隐含)/与 DEF-10 区分=AND 组合带(1.0%)非单列底线,查重口径已预声明",
-   "status": "registered",
+   "status": "consumed",
    "eval_config": {
     "kind": "defensive"
    },
@@ -588,7 +588,8 @@
     "variants_disclosure_only": [
      "yoy<-100 组合带披露变体"
     ]
-   }
+   },
+   "consumed_note": "r5 container exercise closed 2026-09-27 16:0xZ: 3 landing attempts (name-length submission fixes) then full pipeline; mining-side screen = SCREEN_FAIL 'queue gates not met' (metric row 0.0032/0.0668/0.0477/0.5802 n=81, one D-gate stat -5.28, exposure overlap absolute_price+cb_volatility_20d). Screen verdict NOT a research verdict; host-side defensive_eval judgment pending in myAKShare."
   },
   {
    "seed_id": "DEF-13",
