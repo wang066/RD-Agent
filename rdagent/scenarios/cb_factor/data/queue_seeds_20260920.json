@@ -549,7 +549,7 @@
    },
    "construction": "月末窄表单列阈值:stk_close<2 -> hold=0,其余 hold=1,输出月末 hold 列;stk_close 缺失券保留 hold=1。实现硬约束(3GB RLIMIT 教训):仅在月末行窄表上单列/两列阈值,禁全日级物化/日频宽表重排;缺失列的券保留 hold=1 并披露缺失率",
    "citation": "外部锚:广发金工《量化转债月度跟踪》(2026-02,32 基本面+80 价格因子框架内含交易类强制退市风险筛选)/郁言债市(退市新规放大弱资质转债退市风险)/2024 违约潮公开事实;排除:A4 carve-out(非价格隐含基本面比率,是监管退市规则距离的防守过滤,无 IC 排序主张)",
-   "status": "registered",
+   "status": "consumed",
    "eval_config": {
     "kind": "defensive"
    },
@@ -558,7 +558,8 @@
     "variants_disclosure_only": [
      "stk_close<1.5 / <3 披露不判级"
     ]
-   }
+   },
+   "consumed_note": "r5 container exercise closed 2026-09-27 15:0xZ (monitor stop-loss, DEF-8 precedent): >=5 landing attempts over 2h20m, executions succeeded (e.g. 14:20Z) but submissions never landed - no parquet in warehouse/trial/rejected, gen-loop feedback = 'Decision: False' with all-None evaluation, coder refiled under fresh registrar names (def11_facevalue_band_hold etc). Deterministic landing-contract failure, NOT a research verdict and NOT MemoryError. Host-side defensive_eval judgment pending in myAKShare. Flipped consumed + container restarted to advance queue to DEF-12."
   },
   {
    "seed_id": "DEF-12",
