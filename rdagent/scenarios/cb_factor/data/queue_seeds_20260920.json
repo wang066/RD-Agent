@@ -487,7 +487,7 @@
    },
    "construction": "月末窄表横截面:先 dropna 再对 ytm_rt clip 极值(1/99 分位),bottom 20% 分位剔除->下月 hold=0,其余 hold=1,输出月末 hold 列。实现硬约束(3GB RLIMIT 教训):仅在月末行窄表上单列分位,禁全日级物化/日频宽表重排",
    "citation": "支撑:股票侧 div_yield 股息率防御 t6.5 全批最强中性化(fq_candidate_cards/fq_suite2 20260926 同日,收益保护维度活);排除:A9 carve-out(非期限结构横截面排序,纯 ytm 水平底线防守过滤);A1(过滤无 IC 排序主张);数据坑=负 ytm 贴现钳制",
-   "status": "registered",
+   "status": "consumed",
    "eval_config": {
     "kind": "defensive"
    },
@@ -500,7 +500,8 @@
     "variants_disclosure_only": [
      "bottom 10%/30% 披露不判级"
     ]
-   }
+   },
+   "consumed_note": "r4 container exercise closed 2026-09-27 03:0xZ: coding succeeded on first attempt (month-end narrow table, single-column quantile, anti-fat constraints respected), eval ran, mining-side initial screen = SCREEN_FAIL 'queue gates not met' (D-gate fields; metric row 0.0789/0.1666/0.4738/0.7083 n=96 months, top exposure overlap absolute_price+cb_volatility_20d). Screen verdict is NOT a research verdict; host-side defensive_eval judgment pending in myAKShare."
   },
   {
    "seed_id": "DEF-10",
