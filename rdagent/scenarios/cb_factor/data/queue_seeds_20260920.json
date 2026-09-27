@@ -520,7 +520,7 @@
    },
    "construction": "月末窄表横截面:stk_ocfps<=0 -> hold=0,其余 hold=1;ocfps 缺失券保留 hold=1 并在披露记缺失率。实现硬约束(3GB RLIMIT 教训):仅在月末行窄表上单列阈值,禁全日级物化",
    "citation": "支撑:股票侧 ocf_roa_stab 现金盈利稳定性 CANDIDATE_VALIDATED(fq_candidate_cards 20260926 同日,现金流质量维度活);排除:A11 carve-out(纯水平底线过滤,非 repair 词族 delta x 期限结构模具);A4(真 T+1 财务列非价格隐含)",
-   "status": "registered",
+   "status": "consumed",
    "eval_config": {
     "kind": "defensive"
    },
@@ -529,7 +529,8 @@
     "variants_disclosure_only": [
      "ocfps<0.1 披露变体"
     ]
-   }
+   },
+   "consumed_note": "r4 container exercise closed 2026-09-27 03:2xZ: coding succeeded first attempt (month-end narrow table, stk_ocfps<=0 threshold, backfill via searchsorted, memory constraints respected, 675,080 daily values 2018-01-31..2026-01-30); mining-side screen = REDUNDANT with existing warehouse factor 'stock_ocfps' (mean|corr|=0.8177 >= 0.7, DIAGNOSTIC_ONLY) - mechanical reskin dedup, not an economic verdict. Host-side defensive_eval judgment pending in myAKShare."
   }
  ],
  "revision": "r4 (2026-09-27 morning): r3 batch closed (all 3 consumed; DEF-8 host-pending after 14/14 RLIMIT coding failures, TERM-5/6 rejected in-container pending host terms_eval). r4 = 2 defensive floor-filter seeds (DEF-9 ytm income floor / DEF-10 issuer cashflow floor), both single-column cross-sectional thresholds on snapshot columns (container-safe per DEF-8 lesson), priors from same-day stock-side validations (div_yield t6.5 / ocf_roa_stab CANDIDATE_VALIDATED). Terms queue: no well-supported new event windows remain (underlying limit-up axis has R21 -1.30% 0/6yr + F01 NOISE negative priors) - not seeded. H_rdagent_queue_r4 REGISTERED before container start. | r1 (2026-09-20 late): external read-only review driven - DEF-3 split into 3a/3b (OR-logic was two hypotheses), DEF-4 reshaped to basket-level gate (coverage of negative pure-bond premium), every defensive seed gains an [independent] third prediction (risk/state口径) and a primary arm declaration (variants disclosure-only). | r2 (2026-09-21): +DEF-6/DEF-7 cross-sectional always-invested seeds (defensive_xse queue, X-G gates), TERM-4 pending snapshot v2.1. | r3 (2026-09-25): +DEF-8 underwater depth gate (V7/gplearn-decay priors) +TERM-5 redeem notice event +TERM-6 first revise event (mining restart, glm-5.3). myAKShare prereg: rdagent_defensive/terms_queue_prereg_20260920.md r3 sections, H_rdagent_queue_r3 REGISTERED 2026-09-25T21:55:23+08:00. | r3b (2026-09-25 22:10 +08:00 bookkeeping fix): r0-r2 seeds (12) flipped registered->consumed. They were consumed HOST-side (frozen verdicts in myAKShare case files cb_rdagent_queue_smoke_20260920/r1/r2) but never landed parquets in the container-checked dirs, so the container name-level accounting re-served them after restart (live evidence: DEF-3a re-served 14:02:45Z). Re-execution in container adds nothing (container screens are not research verdicts). Only DEF-8/TERM-5/TERM-6 remain registered. | r3c (2026-09-26): DEF-8 construction + anti-fat implementation constraints after 8/8 RLIMIT-3GB MemoryError overnight (economics unchanged); TERM-5/TERM-6 flipped consumed (container-volume landings invisible to host dirs; research verdicts pending host-side). | r3d (2026-09-26 03:2xZ): DEF-8 flipped consumed (14/14 coder-stage RLIMIT failures incl. 6 with anti-fat constraints; engineering-consumed, host defensive_eval judgment pending); cb-mine stopped; r3 container exercise closed, all three seeds host-judgment pending."
