@@ -29,8 +29,15 @@ class CBFactorSettings(BasePropSetting):
     """Maximum report-context characters included in an LLM prompt."""
     combo_digest_enabled: bool = False
     """Optional read-only combo context; never affects runner decisions."""
-    combo_digest_path: str | None = None
-    """Path to an immutable combo digest/summary under the myAKShare tree."""
+    combo_digest_path: str | None = (
+        "data_storage/exploration/factor_lab/cb_combo_v3/combo/combo_digest.json"
+    )
+    """Path to an immutable combo digest/summary under the myAKShare tree.
+
+    Default points at the cb_combo_v3 (2026-09-27) frozen 2-member composite digest
+    (return_skewness_60d + pure_bond_value, direction-aligned). Still opt-in:
+    set CB_FACTOR_COMBO_DIGEST_ENABLED=true at loop start to inject it; the digest
+    is advisory only and never gates factor evaluation."""
     combo_digest_max_chars: int = 12000
     """Maximum combo digest characters included in prompts."""
 
