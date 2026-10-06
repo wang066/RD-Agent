@@ -11,6 +11,7 @@ Seed table: data/queue_seeds_20260920.json (S0 four-element gate embedded).
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -21,7 +22,7 @@ _SEEDS_PATH = _HERE / "data" / "queue_seeds_20260920.json"
 
 
 def load_seeds() -> list[dict]:
-    with open(_SEEDS_PATH, encoding="utf-8") as f:
+    with open(os.environ.get("CB_FACTOR_QUEUE_SEEDS_PATH") or _SEEDS_PATH, encoding="utf-8") as f:
         return json.load(f)["seeds"]
 
 
@@ -50,8 +51,15 @@ def _snapshot(myakshare_path: str) -> pd.DataFrame:
     """Column-pruned schema-v2 snapshot, loaded once per subprocess."""
     global _SNAP
     if _SNAP is None:
-        p = Path(myakshare_path) / "data_storage/exploration/rdagent_cb_snapshot_v2_1.parquet"
-        _SNAP = pd.read_parquet(p)
+        p = Path(os.environ.get("CB_FACTOR_DATA_SNAPSHOT_PATH") or
+                 (Path(myakshare_path) / "data_storage/exploration/rdagent_cb_snapshot_v2_1.parquet"))
+        columns = None
+        if os.environ.get("CB_FACTOR_QUEUE") == "terms":
+            columns = ["ts_code", "trade_date", "open", "close", "year_left", "conv_value",
+                       "coupon_sched", "ytm_rt", "maturity_redeem_price", "fr_notice_open",
+                       "fr_days_since_nocall", "put_days_since", "revise_days_since",
+                       "revise_count", "no_revise_days_since"]
+        _SNAP = pd.read_parquet(p, columns=columns)
         _SNAP["coupon_sched"] = _SNAP["coupon_sched"].fillna("")
     return _SNAP
 
@@ -199,7 +207,7 @@ def _flatten(rep: dict) -> dict:
     for k, v in rep.items():
         if isinstance(v, dict):
             for k2, v2 in v.items():
-                out[f"{k}.{k2}"] = v2
+                out[f"{k}.{k2}"] = json.dumps(v2, ensure_ascii=False, default=str) if isinstance(v2, (dict, list, tuple)) else v2
         elif isinstance(v, (list, tuple)):
             out[k] = json.dumps(v, ensure_ascii=False, default=str)
         else:
@@ -239,7 +247,12 @@ def evaluate(queue: str, myakshare_path: str, factor_name: str,
     if queue == "terms":
         de, te = _import_evaluators(myakshare_path)
         snap = _snapshot(myakshare_path)
-        if "state_entry" in cfg:
+        if cfg.get("premium_order") or cfg.get("first_count") is not None or cfg.get("flag") == "notice":
+            events, violations = te.extract_seed_events(snap, cfg)
+            rep = te.evaluate_terms_event(
+                snap, None, cfg["direction"], events_override=events,
+                asof_violations_override=violations, premium_order=cfg.get("premium_order"))
+        elif "state_entry" in cfg:
             events = _state_entry_events_impl(te, snap, cfg["state_entry"])
             rep = te.evaluate_terms_event(
                 snap, None, cfg["direction"], stratify_pred=cfg.get("stratify"),
