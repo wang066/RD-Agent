@@ -36,7 +36,7 @@ def eval_config_for(factor_name: str) -> dict | None:
 
 def frozen_event_spec(hypothesis: str, queue: str) -> dict | None:
     """Registered binary event tasks have a deterministic spec; the LLM only codes it."""
-    if queue != "terms":
+    if queue not in ("terms", "defensive_xse"):
         return None
     match = re.search(r"\[QUEUE_SEED:([A-Z]+-\d+)\]", str(hypothesis))
     if not match:
@@ -46,6 +46,15 @@ def frozen_event_spec(hypothesis: str, queue: str) -> dict | None:
     if seed is None or not seed["eval_config"].get("output_contract"):
         return None
     cfg = seed["eval_config"]
+    if queue == "defensive_xse" and cfg.get("output_contract") == "profit_cash_filter_v1":
+        return {
+            "factor_name": seed["factor_name"], "expected_direction": "+",
+            "description": seed["construction"] + " Output exactly 0.0/1.0 for EVERY input bond-day. The evaluator samples month ends; do not resample, shift, forward-fill, rank or negate this daily state. Select only the four declared columns before copying. Missing/nonfinite financial values mean keep=1.",
+            "formulation": "0 iff BOTH stk_eps and stk_ocfps are finite AND stk_eps > 0 AND stk_ocfps < 0; otherwise 1. Exactly one row for every input (trade_date, ts_code).",
+            "variables": {k: k for k in ["trade_date", "ts_code", "stk_eps", "stk_ocfps"]},
+        }
+    if queue != "terms":
+        raise ValueError("unsupported frozen filter contract")
     if cfg["output_contract"] != "event_indicator_v1":
         raise ValueError("unsupported event output contract")
     if cfg["flag"] == "notice":
@@ -99,8 +108,13 @@ def _snapshot(myakshare_path: str) -> pd.DataFrame:
                        "coupon_sched", "ytm_rt", "maturity_redeem_price", "fr_notice_open",
                        "fr_days_since_nocall", "put_days_since", "revise_days_since",
                        "revise_count", "no_revise_days_since"]
+        elif os.environ.get("CB_FACTOR_QUEUE") == "defensive_xse" and any(
+            s.get("eval_config", {}).get("snapshot_only") for s in load_seeds()
+        ):
+            columns = ["ts_code", "trade_date", "open", "close", "stk_eps", "stk_ocfps"]
         _SNAP = pd.read_parquet(p, columns=columns)
-        _SNAP["coupon_sched"] = _SNAP["coupon_sched"].fillna("")
+        if "coupon_sched" in _SNAP:
+            _SNAP["coupon_sched"] = _SNAP["coupon_sched"].fillna("")
     return _SNAP
 
 
@@ -236,6 +250,35 @@ def evaluate(queue: str, myakshare_path: str, factor_name: str,
     cfg = eval_config_for(factor_name)
     if cfg is None:
         return {"queue": queue, "queue_error": f"no registered seed for {factor_name}"}
+    if cfg.get("snapshot_only"):
+        if queue != "defensive_xse" or cfg.get("output_contract") != "profit_cash_filter_v1":
+            raise ValueError("snapshot_only requires an audited defensive_xse contract")
+        snap = _snapshot(myakshare_path)
+        if (snap.empty or cfg["end_date"] > 20260831
+                or snap.trade_date.min() < cfg["start_date"] or snap.trade_date.max() > cfg["end_date"]):
+            raise ValueError("snapshot outside frozen research window")
+        _, te = _import_evaluators(myakshare_path, terms_only=True)
+        bad = (np.isfinite(snap.stk_eps) & np.isfinite(snap.stk_ocfps)
+               & snap.stk_eps.gt(0) & snap.stk_ocfps.lt(0))
+        contract = te.validate_binary_indicator(snap, matrix, snap.loc[~bad])
+        common = {"queue": queue, "snapshot_only": True, "accepted": False,
+                  "promoted_diag": False, "generic_ic": "NOT_RUN", "warehouse_dedup": "NOT_RUN",
+                  "asof_status": "SNAPSHOT_FIELDWISE_PIT_REPORT_PERIOD_UNVERIFIED",
+                  "matrix_contract": contract}
+        if contract["status"] != "PASS":
+            return _flatten({**common, "status": "DATA_INVALID", "queue_error": "SPEC_MISMATCH"})
+        # 冻结的最近邻DEF-10，使用同一历史快照；不扫描当前全仓参考矩阵。
+        ref = snap.assign(value=(~snap.stk_ocfps.le(0)).astype(float)).pivot(
+            index="trade_date", columns="ts_code", values="value")
+        dates = _month_end_dates(snap)
+        correlations = matrix.reindex(dates).corrwith(ref.reindex(dates), axis=1, method="spearman").dropna()
+        similarity = float(correlations.abs().median()) if len(correlations) else float("nan")
+        common["def10_dedup"] = {"median_abs_corr": similarity, "months": len(correlations), "threshold": .7}
+        if len(correlations) < 24:
+            return _flatten({**common, "status": "DIAGNOSTIC_ONLY", "queue_error": "DEDUP_INSUFFICIENT_MONTHS"})
+        if similarity >= .7:
+            return _flatten({**common, "status": "DIAGNOSTIC_ONLY", "queue_error": "REDUNDANT_DEF10"})
+        return _flatten({**evaluate_defensive_xse(myakshare_path, matrix), **common, "status": "DIAGNOSTIC_ONLY"})
     if queue == "defensive":
         return evaluate_defensive(myakshare_path, matrix)
     if queue == "defensive_xse":

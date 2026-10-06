@@ -653,6 +653,22 @@ print("OK", len(out))
         matrix = vals.pivot(index="trade_date", columns="ts_code", values="factor_value")
         matrix = matrix.sort_index()
 
+        # 显式冻结的小批防守合同：先逐券日核验，只使用原快照；不读全仓IC/暴露缓存。
+        from rdagent.scenarios.cb_factor import _queue_eval as queue_eval
+        seed_cfg = (queue_eval.eval_config_for(factor_name)
+                    if getattr(self.setting, "queue", "legacy") == "defensive_xse" else None)
+        if seed_cfg and seed_cfg.get("snapshot_only"):
+            if static_findings:
+                raise ValueError("snapshot_only factor has future-data static findings")
+            metrics = queue_eval.evaluate(self.setting.queue, self.setting.myakshare_path, factor_name, matrix)
+            out = Path(self.setting.rejected_output_path)
+            out.mkdir(parents=True, exist_ok=True)
+            output = out / f"{factor_name}.parquet"
+            matrix.to_parquet(output)
+            metrics.update(factor=factor_name, accepted=False, output_path=str(output))
+            output.with_suffix(".metrics.json").write_text(json.dumps(metrics, default=str), encoding="utf-8")
+            return metrics
+
         if getattr(self.setting, "queue", "legacy") == "terms":
             from rdagent.scenarios.cb_factor._queue_eval import check_event_contract
             contract = check_event_contract(self.setting.myakshare_path, factor_name, matrix)

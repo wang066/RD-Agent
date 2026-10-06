@@ -59,6 +59,32 @@ assert te.validate_event_indicator(revise, rev_good, rev_cfg)['status'] == 'PASS
 rev_bad = rev_good.copy(); rev_bad.loc[20200103, 'A'] = 1
 assert te.validate_event_indicator(revise, rev_bad, rev_cfg)['status'] == 'SPEC_MISMATCH'
 
+filter_df = df.assign(stk_eps=[1., 1., 1., None, -1., 1., 0., 1.],
+                      stk_ocfps=[-1., 0., 1., -1., -1., -1., -1., float('inf')])
+filter_cfg = {'kind': 'defensive_xse', 'snapshot_only': True,
+              'output_contract': 'profit_cash_filter_v1', 'direction': '+',
+              'start_date': 20180102, 'end_date': 20260130}
+filter_good = good.copy()
+filter_good.loc[:, 'A'] = [0., 1., 1., 1.]
+filter_good.loc[:, 'B'] = [1., 0., 1., 1.]
+with patch.object(qe, 'eval_config_for', return_value=filter_cfg), \
+     patch.object(qe, '_snapshot', return_value=filter_df), \
+     patch.object(qe, 'evaluate_defensive_xse', side_effect=AssertionError('DRIFT REACHED RETURNS')):
+    for wrong in [filter_good * -1, filter_good * 0, filter_good.drop(index=20200103)]:
+        rep = qe.evaluate('defensive_xse', str(myak), 'filter_probe', wrong)
+        assert rep['status'] == 'DATA_INVALID' and not rep['accepted'], rep
+    rep = qe.evaluate('defensive_xse', str(myak), 'filter_probe', filter_good)
+    assert rep['matrix_contract.status'] == 'PASS' and rep['generic_ic'] == 'NOT_RUN'
+    assert rep['queue_error'] == 'DEDUP_INSUFFICIENT_MONTHS'
+    with patch.object(qe, '_snapshot', return_value=filter_df.assign(trade_date=20260904)):
+        try:
+            qe.evaluate('defensive_xse', str(myak), 'filter_probe', filter_good)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('quarantined snapshot was not rejected')
+print('snapshot filter regression OK (exact binary contract and date ceiling)')
+
 if '--integration' in sys.argv:
     sys.path.insert(0, str(root))
     from rdagent.scenarios.cb_factor import proposal as prop, _queue_eval as live_qe
@@ -95,3 +121,27 @@ if '--integration' in sys.argv:
             coder.develop(exp)
         assert order == ['snapshot', 'coding']
     print('event integration OK (frozen spec, runner gate, cold coding order; zero LLM)')
+
+    filter_seed = {**seed, 'seed_id': 'DEF-15', 'queue': 'defensive_xse',
+                   'factor_name': 'filter_probe', 'eval_config': filter_cfg}
+    with tempfile.TemporaryDirectory() as tmp, \
+         patch.object(live_qe, 'load_seeds', return_value=[filter_seed]), \
+         patch.object(live_qe, '_snapshot', return_value=filter_df), \
+         patch.object(live_qe, 'evaluate_defensive_xse', side_effect=AssertionError('DRIFT REACHED RETURNS')), \
+         patch.object(CBFactorRunner, '_run_heavy', side_effect=AssertionError('FILTER REACHED GENERIC IC')), \
+         patch.multiple(setting, queue='defensive_xse', factor_warehouse_path=tmp,
+                        factor_output_path=tmp, rejected_output_path=tmp):
+        with patch.object(prop, 'APIBackend', side_effect=AssertionError('frozen spec called LLM')):
+            exp = converter.convert('[QUEUE_SEED:DEF-15]', SimpleNamespace())
+        assert exp.sub_tasks[0].factor_name == 'filter_probe'
+        assert set(exp.sub_tasks[0].variables) == {'trade_date', 'ts_code', 'stk_eps', 'stk_ocfps'}
+        runner.setting = SimpleNamespace(eval_v2=True, queue='defensive_xse', myakshare_path=str(myak),
+                                         rejected_output_path=tmp, start_date=20180102, end_date=20260130)
+        for mat, expected in [(filter_good * 0, 'DATA_INVALID'), (filter_good, 'DIAGNOSTIC_ONLY')]:
+            vals = mat.rename_axis('trade_date').reset_index().melt(
+                id_vars='trade_date', var_name='ts_code', value_name='factor_value')
+            result = runner._evaluate_factor('filter_probe', vals)
+            assert result['status'] == expected and not result['accepted'], result
+        assert result['queue_error'] == 'DEDUP_INSUFFICIENT_MONTHS'
+        assert Path(tmp, 'filter_probe.metrics.json').exists()
+    print('snapshot filter integration OK (frozen spec, runner isolation; zero LLM)')
