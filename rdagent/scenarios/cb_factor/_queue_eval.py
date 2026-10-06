@@ -186,61 +186,15 @@ def evaluate_defensive(myakshare_path: str, matrix: pd.DataFrame) -> dict:
 
 
 def _filtered_flag_events(df: pd.DataFrame, cfg: dict) -> tuple[pd.DataFrame, list[str]]:
-    """Flag events (days_since==0) narrowed by row-level conditions
-    (TERM-2: conv_value_lt / year_left_lt evaluated on the event row)."""
-    _, te = _import_evaluators("")
-    col = te.FLAG_COLS[cfg["flag"]]
-    events, violations = te.extract_events(df, col)
-    idx = df.set_index(["ts_code", "trade_date"])
-    keep = []
-    for _, ev in events.iterrows():
-        key = (ev["ts_code"], ev["trade_date"])
-        if key not in idx.index:
-            continue
-        row = idx.loc[key]
-        ok = True
-        if "conv_value_lt" in cfg and not (
-            np.isfinite(row.get("conv_value", np.nan)) and row["conv_value"] < cfg["conv_value_lt"]
-        ):
-            ok = False
-        if ok and "year_left_lt" in cfg and not (
-            np.isfinite(row.get("year_left", np.nan)) and row["year_left"] < cfg["year_left_lt"]
-        ):
-            ok = False
-        if ok:
-            keep.append(ev)
-    return pd.DataFrame(keep), violations
+    """兼容旧调用入口；嵌套筛选由宿主共享选择器解释。"""
+    _, te = _import_evaluators("", terms_only=True)
+    return te.extract_seed_events(df, cfg)
 
 
 def _state_entry_events_impl(te, df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
-    """First crossing of a state condition, per bond (TERM-3).
-    cfg: {year_left_lt: 1.5, pbp_pctile_min: 0.7}. pbp (pure-bond premium) is
-    computed only on the candidate event dates' cross-sections (a few hundred
-    dates x ~500 bonds); events carry a pbp_band stratify column."""
-    cand = df[df["year_left"] < cfg["year_left_lt"]].sort_values("trade_date")
-    if len(cand) == 0:
-        return pd.DataFrame(columns=["ts_code", "trade_date", "pbp_band"])
-    first = cand.groupby("ts_code", as_index=False).first()[["ts_code", "trade_date"]]
-    ev_dates = set(first["trade_date"].astype(int))
-    day_rows = df[df["trade_date"].isin(ev_dates)].copy()
-    day_rows["pbp"] = te.pure_bond_premium(day_rows)
-    day_rows["pbp_pctile"] = day_rows.groupby("trade_date")["pbp"].rank(pct=True)
-    med = day_rows.groupby("trade_date")["pbp"].transform("median")
-    day_rows["pbp_band"] = np.where(day_rows["pbp"] >= med, "high", "low")
-    idx = day_rows.set_index(["ts_code", "trade_date"])
-    rows = []
-    for _, r in first.iterrows():
-        key = (r["ts_code"], int(r["trade_date"]))
-        if key not in idx.index:
-            continue
-        row = idx.loc[key]
-        p = row.get("pbp_pctile")
-        if not np.isfinite(p):
-            continue
-        if p >= cfg.get("pbp_pctile_min", 0.0):
-            rows.append({"ts_code": r["ts_code"], "trade_date": key[1],
-                         "pbp_band": row.get("pbp_band")})
-    return pd.DataFrame(rows)
+    """兼容旧 smoke 调用；联合条件先筛选，再取每券首次。"""
+    return te.state_entry_events(df, cfg)
+
 
 def _flatten(rep: dict) -> dict:
     """Nested evaluator report -> flat metrics dict for the runner's metrics
@@ -293,25 +247,11 @@ def evaluate(queue: str, myakshare_path: str, factor_name: str,
         if contract and contract["status"] != "PASS":
             return _flatten({"queue": "terms", "queue_error": "SPEC_MISMATCH: event indicator differs from frozen seed",
                              "event_contract": contract, "promoted_diag": False})
-        if contract or cfg.get("premium_order") or cfg.get("first_count") is not None or cfg.get("flag") == "notice":
-            events, violations = te.extract_seed_events(snap, cfg)
-            rep = te.evaluate_terms_event(
-                snap, None, cfg["direction"], events_override=events,
-                asof_violations_override=violations, premium_order=cfg.get("premium_order"))
-        elif "state_entry" in cfg:
-            events = _state_entry_events_impl(te, snap, cfg["state_entry"])
-            rep = te.evaluate_terms_event(
-                snap, None, cfg["direction"], stratify_pred=cfg.get("stratify"),
-                events_override=events)
-        else:
-            if cfg.get("events_filter"):
-                events, violations = _filtered_flag_events(snap, cfg)
-                rep = te.evaluate_terms_event(
-                    snap, cfg["flag"], cfg["direction"], stratify_pred=cfg.get("stratify"),
-                    events_override=events, asof_violations_override=violations)
-            else:
-                rep = te.evaluate_terms_event(
-                    snap, cfg["flag"], cfg["direction"], stratify_pred=cfg.get("stratify"))
+        events, violations = te.extract_seed_events(snap, cfg)
+        rep = te.evaluate_terms_event(
+            snap, None, cfg["direction"], stratify_pred=cfg.get("stratify"),
+            events_override=events, asof_violations_override=violations,
+            premium_order=cfg.get("premium_order"))
         rep["queue"] = "terms"
         if contract:
             rep["event_contract"] = contract
