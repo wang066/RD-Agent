@@ -653,6 +653,19 @@ print("OK", len(out))
         matrix = vals.pivot(index="trade_date", columns="ts_code", values="factor_value")
         matrix = matrix.sort_index()
 
+        if getattr(self.setting, "queue", "legacy") == "terms":
+            from rdagent.scenarios.cb_factor._queue_eval import check_event_contract
+            contract = check_event_contract(self.setting.myakshare_path, factor_name, matrix)
+            if contract and contract["status"] != "PASS":
+                rejected_dir = Path(self.setting.rejected_output_path)
+                rejected_dir.mkdir(parents=True, exist_ok=True)
+                out_path = rejected_dir / f"{factor_name}.parquet"
+                matrix.to_parquet(out_path)
+                out_path.with_suffix(".contract.json").write_text(json.dumps(contract), encoding="utf-8")
+                return {"factor": factor_name, "status": "DATA_INVALID", "accepted": False,
+                        "rejected": "SPEC_MISMATCH: frozen event indicator contract failed before evaluation",
+                        "event_contract": contract, "output_path": str(out_path)}
+
         # P5 gate 3 - pseudo-wide sections (cohort step functions) are caught
         # BEFORE the expensive IC eval: they are not factors at all.
         from rdagent.scenarios.cb_factor import engine_check as ec

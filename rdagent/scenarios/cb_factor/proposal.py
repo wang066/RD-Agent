@@ -309,6 +309,10 @@ class CBFactorHypothesis2Experiment(FactorHypothesis2Experiment):
         budget). The legacy path keeps the base rendering unchanged."""
         from rdagent.scenarios.cb_factor.conf import CB_FACTOR_SETTING as s
 
+        from rdagent.scenarios.cb_factor._queue_eval import frozen_event_spec
+        if frozen_event_spec(str(hypothesis), s.queue) is not None:
+            return self.convert_response("{}", hypothesis, trace)
+
         context, json_flag = self.prepare_context(hypothesis, trace)
         system_prompt = T("components.proposal.prompts:hypothesis2experiment.system_prompt").r(
             targets=self.targets,
@@ -387,6 +391,11 @@ class CBFactorHypothesis2Experiment(FactorHypothesis2Experiment):
 
         from rdagent.components.coder.factor_coder.factor import FactorTask
         from rdagent.scenarios.cb_factor.conf import CB_FACTOR_SETTING
+
+        from rdagent.scenarios.cb_factor._queue_eval import frozen_event_spec
+        frozen = frozen_event_spec(str(hypothesis), CB_FACTOR_SETTING.queue)
+        if frozen is not None:
+            response = json.dumps({frozen["factor_name"]: frozen})
 
         # strip optional markdown fences before parsing
         response = response.strip()

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 import numpy as np
@@ -31,6 +32,45 @@ def eval_config_for(factor_name: str) -> dict | None:
         if s["factor_name"] == factor_name and s.get("status") == "registered":
             return s["eval_config"]
     return None
+
+
+def frozen_event_spec(hypothesis: str, queue: str) -> dict | None:
+    """Registered binary event tasks have a deterministic spec; the LLM only codes it."""
+    if queue != "terms":
+        return None
+    match = re.search(r"\[QUEUE_SEED:([A-Z]+-\d+)\]", str(hypothesis))
+    if not match:
+        return None
+    seed = next((s for s in load_seeds() if s["seed_id"] == match[1]
+                 and s.get("status") == "registered" and s.get("queue") == queue), None)
+    if seed is None or not seed["eval_config"].get("output_contract"):
+        return None
+    cfg = seed["eval_config"]
+    if cfg["output_contract"] != "event_indicator_v1":
+        raise ValueError("unsupported event output contract")
+    if cfg["flag"] == "notice":
+        fields = ["fr_notice_open"]
+        formula = "1 iff fr_notice_open == 1 and previous observed fr_notice_open == 0 within the SAME ts_code sorted by trade_date; no previous row means 0. Otherwise 0."
+    elif cfg["flag"] == "revise" and cfg.get("first_count") == 1:
+        fields = ["revise_days_since", "revise_count"]
+        formula = "1 iff revise_days_since == 0 AND revise_count == 1, otherwise 0. Do not substitute the first event observed in the sample for count == 1."
+    else:
+        raise ValueError("no frozen binary specification for this event seed")
+    return {
+        "factor_name": seed["factor_name"],
+        "description": seed["construction"] + " FROZEN event_indicator_v1: return exactly 0.0/1.0 for EVERY input bond-day. No holding-window occupancy, premium weighting, clipping, ranks or sign multiplication. The expected_direction concerns subsequent returns, not the indicator value. Select ONLY the listed columns BEFORE copy/sort/groupby. h5/20/60 are evaluator horizons, never factor parameters.",
+        "formulation": formula,
+        "variables": {k: k for k in ["trade_date", "ts_code"] + fields},
+        "expected_direction": cfg["direction"],
+    }
+
+
+def check_event_contract(myakshare_path: str, factor_name: str, matrix: pd.DataFrame) -> dict | None:
+    cfg = eval_config_for(factor_name)
+    if not cfg or not cfg.get("output_contract"):
+        return None
+    _, te = _import_evaluators(myakshare_path, terms_only=True)
+    return te.validate_event_indicator(_snapshot(myakshare_path), matrix, cfg)
 
 
 _SNAP: pd.DataFrame | None = None
@@ -64,7 +104,7 @@ def _snapshot(myakshare_path: str) -> pd.DataFrame:
     return _SNAP
 
 
-def _import_evaluators(myakshare_path: str):
+def _import_evaluators(myakshare_path: str, *, terms_only: bool = False):
     import sys
 
     p = str(Path(myakshare_path) / "research_layer" / "factor_evaluation")
@@ -72,8 +112,10 @@ def _import_evaluators(myakshare_path: str):
         sys.path.insert(0, p)
     if myakshare_path not in sys.path:
         sys.path.insert(0, myakshare_path)
-    import defensive_eval as de
     import terms_eval as te
+    de = None
+    if not terms_only:
+        import defensive_eval as de
 
     return de, te
 
@@ -245,9 +287,13 @@ def evaluate(queue: str, myakshare_path: str, factor_name: str,
     if queue == "defensive_xse":
         return evaluate_defensive_xse(myakshare_path, matrix)
     if queue == "terms":
-        de, te = _import_evaluators(myakshare_path)
+        de, te = _import_evaluators(myakshare_path, terms_only=True)
         snap = _snapshot(myakshare_path)
-        if cfg.get("premium_order") or cfg.get("first_count") is not None or cfg.get("flag") == "notice":
+        contract = te.validate_event_indicator(snap, matrix, cfg) if cfg.get("output_contract") else None
+        if contract and contract["status"] != "PASS":
+            return _flatten({"queue": "terms", "queue_error": "SPEC_MISMATCH: event indicator differs from frozen seed",
+                             "event_contract": contract, "promoted_diag": False})
+        if contract or cfg.get("premium_order") or cfg.get("first_count") is not None or cfg.get("flag") == "notice":
             events, violations = te.extract_seed_events(snap, cfg)
             rep = te.evaluate_terms_event(
                 snap, None, cfg["direction"], events_override=events,
@@ -267,5 +313,7 @@ def evaluate(queue: str, myakshare_path: str, factor_name: str,
                 rep = te.evaluate_terms_event(
                     snap, cfg["flag"], cfg["direction"], stratify_pred=cfg.get("stratify"))
         rep["queue"] = "terms"
+        if contract:
+            rep["event_contract"] = contract
         return _flatten(rep)
     return {"queue": queue, "queue_error": f"unknown queue {queue}"}

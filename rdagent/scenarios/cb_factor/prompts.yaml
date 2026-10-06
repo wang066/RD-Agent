@@ -110,14 +110,18 @@ cb_factor_interface: |-
   - Use only pandas/numpy/scipy. No network access. No try/except - let errors propagate.
   - The factor name and economic intuition must be described in the module docstring.
   - Output one row per (trade_date, ts_code) where the factor is defined; drop NaN factor values.
-  - Factor values must vary cross-sectionally (a constant factor is worthless).
-  - Prefer robust formulations: clip/winsorize extreme values, use ranks or ratios where
+  - A frozen event_indicator_v1 task MUST preserve its exact 0/1 event-day definition,
+    including zero on every non-event day. Never add holding windows, premium weights,
+    clipping or ranks to that task. Its expected_direction describes returns, not the sign of the indicator.
+  - For other tasks, factor values should vary cross-sectionally.
+  - For other tasks, prefer robust formulations: clip/winsorize extreme values, use ranks or ratios where
     scale-invariant comparison matters.
   - MEMORY BUDGET ~1.5 GB working set (2026-09-12: hard RLIMIT is 2.5 GB; the
     shared-cache refactor already removed the multi-GB evaluator overhead, so this
     budget is all yours): the evaluator runs your module under a hard memory cap and the
     MemoryError traceback is returned as an execution failure. Never pivot/unstack the
-    full panel (trade_date x ts_code); process per bond instead - sort by (ts_code,
+    full panel (trade_date x ts_code). Select only required columns BEFORE copying or sorting;
+    process per bond instead - sort by (ts_code,
     trade_date) and use df.groupby('ts_code', sort=False) with vectorized
     rolling/shift/diff inside each group. del intermediate frames once consumed, cast
     large intermediate numeric arrays to float32, and avoid patterns that materialize
