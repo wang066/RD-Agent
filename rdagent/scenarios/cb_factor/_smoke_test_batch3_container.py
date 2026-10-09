@@ -96,6 +96,46 @@ assert hyp_lines[-1]["tokens_in"] <= hyp_lines[-1]["budget"], hyp_lines[-1]
 print(f"budgeted gen() OK + prompt_metrics.jsonl written "
       f"(tokens_in={hyp_lines[-1]['tokens_in']} <= {hyp_lines[-1]['budget']})")
 
+# The real backend validates JSON before convert_response; S0 is an object.
+from pydantic import TypeAdapter
+from unittest.mock import patch
+from rdagent.core.exception import FactorEmptyError
+
+payload = {
+    "hypothesis": "S0 probe", "reason": "r",
+    "s0": {"counterparty": "holder", "mechanism": "forced selling",
+           "predictions": ["p1", "p2"], "fields_asof": "announcement T+1"},
+}
+
+
+class _TypedHypBackend:
+    calls = 0
+
+    def build_messages_and_create_chat_completion(self, *a, **kw):
+        self.__class__.calls += 1
+        response = json.dumps(payload)
+        TypeAdapter(kw["json_target_type"]).validate_json(response)
+        return response
+
+
+with patch.object(CB_FACTOR_SETTING, "queue", "defensive_xse"), \
+     patch.object(CB_FACTOR_SETTING, "freegen_enabled", True), \
+     patch.object(proposal_mod, "APIBackend", _TypedHypBackend):
+    accepted = gen.gen(trace)
+    assert "counterparty=holder" in accepted.reason
+    # Exercise the corrective call's response type too, without network IO.
+    with patch.object(gen, "convert_response", side_effect=[ValueError("retry probe"), accepted]):
+        assert gen.gen(trace) is accepted
+    assert _TypedHypBackend.calls == 3
+    del payload["s0"]["fields_asof"]
+    try:
+        gen.gen(trace)
+    except FactorEmptyError:
+        pass
+    else:
+        raise AssertionError("incomplete S0 must still fail")
+print("nested S0 primary/retry parsing and incomplete-S0 rejection OK")
+
 # ---------------- 3. one factor per round + direction ----------------
 h2e = CBFactorHypothesis2Experiment()
 resp = json.dumps(

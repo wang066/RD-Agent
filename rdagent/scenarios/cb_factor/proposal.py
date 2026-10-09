@@ -253,7 +253,7 @@ class CBFactorHypothesisGen(FactorHypothesisGen):
         )
         try:
             resp = APIBackend().build_messages_and_create_chat_completion(
-                user_prompt, system_prompt, json_mode=json_flag, json_target_type=dict[str, str]
+                user_prompt, system_prompt, json_mode=json_flag, json_target_type=dict[str, str | dict]
             )
         except RuntimeError as e:
             _raise_outage_as_empty(e, "hypothesis")
@@ -268,7 +268,7 @@ class CBFactorHypothesisGen(FactorHypothesisGen):
             budget.verify_final(retry_prompt, system_prompt, s, retry=1)
             try:
                 resp2 = APIBackend().build_messages_and_create_chat_completion(
-                    retry_prompt, system_prompt, json_mode=True, json_target_type=dict[str, str]
+                    retry_prompt, system_prompt, json_mode=True, json_target_type=dict[str, str | dict]
                 )
             except RuntimeError as e:
                 _raise_outage_as_empty(e, "hypothesis-retry")
