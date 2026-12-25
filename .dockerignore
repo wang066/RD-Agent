@@ -1,0 +1,16 @@
+.git
+.idea
+**/__pycache__
+**/*.pyc
+**/*.pyo
+web/node_modules
+web/dist
+git_ignore_folder
+log
+docs
+test
+.env
+.env.*
+!.env.example
+CHANGELOG.md
+Makefile

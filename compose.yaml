@@ -1,0 +1,33 @@
+# Development environment for RD-Agent.
+#   Enter a shell:     docker compose run rdagent
+#   Run one command:   docker compose run --rm rdagent rdagent health_check --no-check-env
+services:
+  rdagent:
+    build: .
+    image: rdagent:dev
+    init: true
+    working_dir: /app/RD-Agent
+    command: sleep infinity
+    env_file:
+      # LLM keys etc. Create it from .env.example; missing file is OK.
+      - path: .env
+        required: false
+    volumes:
+      # Source-of-truth bind mount from Windows. The entrypoint rsyncs it into
+      # the container-local /app/RD-Agent before every run: the 9p bind mount
+      # itself is far too slow for RD-Agent's runtime IO (trace pickles,
+      # pickle_cache/, prompt_cache.db SQLite).
+      - .:/app/RD-Agent-src
+      # Write-heavy dirs persist in named volumes at their expected locations.
+      - rdagent-log:/app/RD-Agent/log
+      - rdagent-gitignore:/app/RD-Agent/git_ignore_folder
+      # Keep pip cache between container runs.
+      - pip-cache:/root/.cache
+      # Let RD-Agent spawn sibling containers on the host Docker daemon.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # myAKShare project (data + factor evaluation) for the cb_factor scenario.
+      - ../myAKShare:/app/myAKShare
+volumes:
+  pip-cache:
+  rdagent-log:
+  rdagent-gitignore:
