@@ -41,19 +41,41 @@ def test_retains_probe_failure_with_successful_cli_exit(tmp_path, decision, reas
             adapter._digest(malformed, queue, tmp_path)
 
 
-def test_real_scout_cli_and_sqlite_with_synthetic_inputs(tmp_path, monkeypatch):
+@pytest.fixture
+def myakshare_checkout(tmp_path, monkeypatch):
     root = os.environ.get("RDAGENT_TEST_MYAKSHARE_ROOT")
     if not root:
         pytest.skip("RDAGENT_TEST_MYAKSHARE_ROOT selects a myAKShare checkout")
     monkeypatch.syspath_prepend(root)
     monkeypatch.setenv("MYAKSHARE_DATA_BACKEND", "clickhouse")
-    import pandas as pd
-    from common import calendar_utils
-    from data_layer.access import storage
-    from research_layer.factor_lab import data, scout
+    from research_layer.factor_lab import scout
     from research_layer.factor_registry import store
 
     monkeypatch.setattr(store, "DEFAULT_REGISTRY_DB", tmp_path / "legacy.sqlite")
+
+    def run(argv, **kwargs):
+        assert argv[1:3] == ["-m", "research_layer.factor_lab.scout"] and kwargs["shell"] is False
+        assert kwargs["cwd"] == Path(root).resolve()
+        assert not {"--no-blacklist", "--no-registry", "--force-retest-reason"}.intersection(argv)
+        assert Path(argv[argv.index("--registry-db") + 1]).parent == tmp_path
+        assert Path(argv[argv.index("--output-dir") + 1]).is_relative_to(tmp_path)
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            status = scout.main(argv[3:])
+        return SimpleNamespace(returncode=status, stdout=stdout.getvalue())
+
+    monkeypatch.setattr(adapter.subprocess, "run", run)
+    return root
+
+
+def test_real_scout_cli_and_sqlite_with_synthetic_inputs(tmp_path, monkeypatch, myakshare_checkout):
+    root = myakshare_checkout
+    import pandas as pd
+    from common import calendar_utils
+    from data_layer.access import storage
+    from research_layer.factor_lab import data
+    from research_layer.factor_registry import store
+
     db = tmp_path / "registry.sqlite"
     store.FactorRegistryStore(db).init_db()
     code = "123001.SZ"
@@ -65,16 +87,6 @@ def test_real_scout_cli_and_sqlite_with_synthetic_inputs(tmp_path, monkeypatch):
     monkeypatch.setattr(data, "_load_price_panels", lambda cfg: (opens, None, None, {}))
     monkeypatch.setattr(data, "load_wide", lambda *a, **k: scores)
 
-    def run(argv, **kwargs):
-        assert argv[1:3] == ["-m", "research_layer.factor_lab.scout"] and kwargs["shell"] is False
-        assert kwargs["cwd"] == Path(root).resolve()
-        assert "--no-blacklist" not in argv and "--no-registry" not in argv
-        stdout = io.StringIO()
-        with contextlib.redirect_stdout(stdout):
-            status = scout.main(argv[3:])
-        return SimpleNamespace(returncode=status, stdout=stdout.getvalue())
-
-    monkeypatch.setattr(adapter.subprocess, "run", run)
     digest = adapter.submit(PROPOSAL, allowed_factors=["double_low"], myakshare_root=root,
                             registry_db=db, run_dir=tmp_path / "run", start=DAYS[0], end=DAYS[-1])
     assert digest["decision"] == "KEEP"
@@ -94,3 +106,56 @@ def test_real_scout_cli_and_sqlite_with_synthetic_inputs(tmp_path, monkeypatch):
                            registry_db=empty_db, run_dir=tmp_path / "empty", start=DAYS[0], end=DAYS[-1])
     assert empty["decision"] == "KILL" and empty["reason"] == "DAILY_SHORT_NO_OBSERVATIONS"
     assert all(row["observations"] == 0 for row in empty["daily_short"]["metrics"].values())
+
+
+def test_registry_blacklist_stops_cross_repo_probe_before_data(tmp_path, monkeypatch, myakshare_checkout):
+    from common import calendar_utils
+    from data_layer.access import clickhouse_backend, storage
+    from research_layer.factor_lab import data, scout
+    from research_layer.factor_registry import store
+
+    db = tmp_path / "registry.sqlite"
+    registry = store.FactorRegistryStore(db)
+    registry.init_db()
+    asset, factor = "convertible_bond", PROPOSAL["factor"]
+    candidate_id = store.named_candidate_id(asset, factor)
+    with registry.connect() as conn:
+        registry.upsert_candidate(
+            conn, candidate_id=candidate_id, fingerprint=store.named_fingerprint(asset, factor),
+            asset=asset, name=factor, origin_source="test", hypothesis=PROPOSAL["hypothesis"],
+            asof_status="PIT_PENDING",
+        )
+    registry.set_review(candidate_id, status="REJECTED", reject_reason="weak")
+
+    calls = []
+
+    def unexpected(*args, **kwargs):
+        calls.append("data or evaluation")
+        pytest.fail("blacklisted proposal must stop before data access or evaluation")
+
+    for module, names in (
+        (clickhouse_backend, ("client",)), (storage, ("factor_catalog_identity",)),
+        (calendar_utils, ("get_trading_days",)), (scout, ("_run_single_probe",)),
+        (data, ("resolve_candidates", "_load_price_panels", "load_wide")),
+    ):
+        for name in names:
+            monkeypatch.setattr(module, name, unexpected)
+
+    run = tmp_path / "run"
+    result = adapter.submit(PROPOSAL, allowed_factors=[factor], myakshare_root=myakshare_checkout,
+                            registry_db=db, run_dir=run, start=DAYS[0], end=DAYS[-1])
+    assert not calls
+    assert result["decision"] == "KILL" and result["status"] == "killed"
+    assert result["blocked_by_registry"] is True
+    assert result["reason"] == "REGISTRY_BLACKLIST_BLOCKED: weak"
+    assert "daily_short" not in result and result["evidence_path"] == ""
+    assert not list(run.rglob("daily_short.json"))
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT review_status, reject_reason FROM human_reviews").fetchall() == [
+            ("REJECTED", "weak")
+        ]
+        audit, = conn.execute(
+            "SELECT candidate_id, decision, verdict, raw_ic, rank_ic, metrics_json FROM factor_evaluations"
+        ).fetchall()
+        assert audit[:5] == (candidate_id, "KILL", "REGISTRY_BLACKLIST_BLOCKED", None, None)
+        assert "daily_short" not in json.loads(audit[5])
