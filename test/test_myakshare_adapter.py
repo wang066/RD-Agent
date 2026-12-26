@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -159,3 +160,49 @@ def test_registry_blacklist_stops_cross_repo_probe_before_data(tmp_path, monkeyp
         ).fetchall()
         assert audit[:5] == (candidate_id, "KILL", "REGISTRY_BLACKLIST_BLOCKED", None, None)
         assert "daily_short" not in json.loads(audit[5])
+
+
+def test_restricted_formula_binds_subprocess_receipt_and_artifact(tmp_path, monkeypatch):
+    proposal = dict(schema=adapter.FORMULA_SCHEMA, probe_id="formula", template="T1", field="premium_rt",
+                    hypothesis="rank signal", kill_criterion="unavailable source")
+    root = tmp_path / "myakshare"
+    entry = root / "research_layer/factor_mining/restricted_formula.py"
+    entry.parent.mkdir(parents=True)
+    entry.touch()
+    run_dir = tmp_path / "run"
+    output = run_dir / "formula"
+    relpath = "artifacts/one.parquet"
+    artifact = output / relpath
+    start, end = DAYS[0], DAYS[-1]
+
+    def run(argv, **kwargs):
+        assert argv[1:3] == ["-m", "research_layer.factor_mining.restricted_formula"]
+        assert kwargs["cwd"] == root and kwargs["shell"] is False
+        assert kwargs["env"]["MYAKSHARE_DATA_BACKEND"] == "clickhouse"
+        assert json.loads(Path(argv[4]).read_text("utf-8")) == proposal
+        payload = b"test artifact"
+        artifact.parent.mkdir(parents=True)
+        artifact.write_bytes(payload)
+        inputs = dict(backend="clickhouse", start_date=start, end_date=end, fields={"premium_rt": {}})
+        inputs["record_digest"] = adapter._content_digest(inputs)
+        definition = dict(candidate_id="one", expression="cs_rank(premium_rt)", generated_by="template:T1",
+                          params={"field": "premium_rt"}, source_fields=["premium_rt"])
+        receipt = dict(schema=adapter.FORMULA_SCHEMA, mode="materialization_only", probe_id="formula",
+                       proposal_digest=adapter._content_digest(proposal), window=[start, end],
+                       pit_status="PIT_PENDING", review_status="NOT_REGISTERED", definition=definition,
+                       research_inputs=inputs, artifact=dict(candidate_id="one", expression=definition["expression"],
+                           source_fields=["premium_rt"], date_min=start, date_max=end, path=relpath,
+                           sha256=hashlib.sha256(payload).hexdigest()))
+        (output / "formula_receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(adapter.subprocess, "run", run)
+    with pytest.raises(ValueError, match="without executable content"):
+        adapter.submit_formula({**proposal, "path": "anywhere"}, myakshare_root=root, run_dir=run_dir,
+                               start=start, end=end)
+    assert not run_dir.exists()
+    receipt = adapter.submit_formula(proposal, myakshare_root=root, run_dir=run_dir, start=start, end=end)
+    assert receipt["review_status"] == "NOT_REGISTERED"
+    artifact.write_bytes(b"changed after receipt")
+    with pytest.raises(adapter.ScoutProtocolError, match="formula evidence"):
+        adapter._formula_receipt(output, proposal, start, end)
